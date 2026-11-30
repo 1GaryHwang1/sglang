@@ -120,6 +120,10 @@ class SchedulingEngineView:
     enable_priority_scheduling: bool
     schedule_low_priority_values_first: bool
 
+    kv_capacity_tokens: int
+    kv_free_tokens: int
+    kv_evictable_tokens: int
+
     running_reqs: tuple[Req, ...]
 
 

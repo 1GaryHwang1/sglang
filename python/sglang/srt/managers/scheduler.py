@@ -1875,9 +1875,10 @@ class Scheduler(
             tree_cache=self.tree_cache,
             enable_hierarchical_cache=self.enable_hierarchical_cache,
             enable_priority_scheduling=self.enable_priority_scheduling,
-            schedule_low_priority_values_first=(
-                self.schedule_low_priority_values_first
-            ),
+            schedule_low_priority_values_first=self.schedule_low_priority_values_first,
+            kv_capacity_tokens=self.max_total_num_tokens,
+            kv_free_tokens=self.token_to_kv_pool_allocator.available_size(),
+            kv_evictable_tokens=self.tree_cache.evictable_size(),
             running_reqs=tuple(running_batch.reqs),
         )
 
