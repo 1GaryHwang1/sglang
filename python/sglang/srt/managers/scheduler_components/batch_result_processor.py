@@ -78,6 +78,7 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
     from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
     from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
+    from sglang.srt.observability.scheduling_state import SchedulingStateCollector
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +113,7 @@ class SchedulerBatchResultProcessor:
     output_streamer: SchedulerOutputStreamer
     beam_coordinator: BeamCoordinator
     abort_request: Callable
+    scheduling_state: Optional[SchedulingStateCollector] = None
 
     def process_batch_result_prebuilt(self, batch: ScheduleBatch):
         assert self.disaggregation_mode == DisaggregationMode.DECODE
@@ -367,6 +369,17 @@ class SchedulerBatchResultProcessor:
                         self._maybe_update_reasoning_tokens(req, next_token_id)
 
                         req.update_finish_state()
+                    if (
+                        self.scheduling_state is not None
+                        and sampling_mask_finish_reason is None
+                        and not isinstance(req.finished_reason, FINISH_ABORT)
+                        and (
+                            req.beam_group.num_committed == 1
+                            if req.beam_group is not None
+                            else len(req.output_ids) == 1
+                        )
+                    ):
+                        self.scheduling_state.record_first_token(req.rid)
                     # A mixed spec tail committed its pending bonus token; advance
                     # so the next spec prepare_for_decode reserves from the right base.
                     if (

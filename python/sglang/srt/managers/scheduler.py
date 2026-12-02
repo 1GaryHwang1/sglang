@@ -324,6 +324,10 @@ from sglang.srt.observability.scheduler_stage_metrics import (
     SCHEDULER_STAGE_SANITY_CHECK_CACHE,
     scheduler_stage_method,
 )
+from sglang.srt.observability.scheduling_state import (
+    SchedulingAgentCallback,
+    SchedulingStateCollector,
+)
 from sglang.srt.observability.startup_time import build_scheduler_startup_time
 from sglang.srt.observability.trace import process_tracing_init, trace_set_thread_info
 from sglang.srt.parser.reasoning_parser import ReasoningParser
@@ -720,6 +724,7 @@ class Scheduler(
 
         self.init_output_streamer()
 
+        self.init_scheduling_agent()
         self.init_batch_result_processor()
 
         self.init_rank_consensus_checker()
@@ -2117,6 +2122,8 @@ class Scheduler(
         The one place a new per-iteration input source belongs; the return
         value exists for the pipeline stages that relay requests onward.
         """
+        if self.scheduling_state is not None:
+            self.scheduling_state.tick()
         local_reqs = []
         if (
             get_parallel().pp_rank == 0
@@ -2538,6 +2545,51 @@ class Scheduler(
             future_map=self.future_map,
         )
 
+    def init_scheduling_agent(self) -> None:
+        self.scheduling_state: Optional[SchedulingStateCollector] = None
+        self.scheduling_agent: Optional[SchedulingAgentCallback] = None
+        callback = envs.SGLANG_SCHEDULING_AGENT_CALLBACK.get()
+        shadow_config = envs.SGLANG_SCHEDULING_SHADOW_CONFIG.get()
+        parallel = get_parallel()
+        if (
+            (callback or shadow_config)
+            and self.disaggregation_mode == DisaggregationMode.NULL
+            and self.is_generation
+            and self.dllm_config is None
+            and parallel.pp_rank == parallel.attn_tp_rank == parallel.attn_cp_rank == 0
+        ):
+            shadow = None
+            if shadow_config:
+                from sglang.srt.observability.scheduling_shadow import SchedulingShadow
+
+                if parallel.dp_size != 1 or parallel.pp_size != 1:
+                    raise ValueError(
+                        "Scheduling shadow evaluation requires DP and PP sizes of one"
+                    )
+                shadow = SchedulingShadow(
+                    shadow_config,
+                    tp_size=parallel.tp_size,
+                    builtin_names=lambda: tuple(
+                        name for name, entry in self.policy.policy_registry.items()
+                        if entry.registered_snapshot is None
+                    ),
+                    kv_capacity=self.max_total_num_tokens,
+                    prefill_budget=min(
+                        self.max_prefill_tokens,
+                        self.chunked_prefill_size or self.max_prefill_tokens,
+                    ),
+                    max_running=self.max_running_requests,
+                    page_size=self.page_size,
+                    eviction=get_memory().radix_eviction_policy,
+                )
+            if callback:
+                self.scheduling_agent = SchedulingAgentCallback(callback)
+            self.scheduling_state = SchedulingStateCollector(
+                shadow=shadow,
+                on_window_closed=self.scheduling_agent.submit if callback else None,
+            )
+            self.scheduling_state.record_policy_change(self.policy.policy.snapshot())
+
     def init_batch_result_processor(self) -> None:
         self.init_beam_coordinator()
         self.batch_result_processor = SchedulerBatchResultProcessor(
@@ -2561,6 +2613,7 @@ class Scheduler(
             output_streamer=self.output_streamer,
             beam_coordinator=self.beam_coordinator,
             abort_request=self.abort_request,
+            scheduling_state=self.scheduling_state,
         )
 
     def init_req_max_new_tokens(self, req):
@@ -3217,6 +3270,14 @@ class Scheduler(
             recv_req.pp_prefetch_ticketed = bool(self._prefetch_kvcache(req))
             self.tree_cache.bind_prefetch_ticket(req.rid, recv_req.pp_prefetch_ticketed)
 
+        # Use scheduler receipt time and the final (possibly padded or truncated)
+        # prompt length. Grammar waits count towards TTFT, requeues skip intake.
+        if (
+            self.scheduling_state is not None
+            and len(req.origin_input_ids) > 0
+            and not is_health_check_generate_req(req)
+        ):
+            self.scheduling_state.record_engine_arrival(req)
         added_to_grammar_queue = self.grammar_manager.process_req_with_grammar(req)
         if not added_to_grammar_queue:
             if self._add_request_to_queue(req):
@@ -3445,6 +3506,8 @@ class Scheduler(
 
     def _release_aborted_request(self, req: Req) -> None:
         """Drop the cache-side state an aborted request left behind."""
+        if self.scheduling_state is not None:
+            self.scheduling_state.record_engine_terminal(req)
         self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
 
         # TODO: Support scheduling-data cleanup in PD mode.
@@ -4308,6 +4371,10 @@ class Scheduler(
             )
 
         new_batch.prepare_for_extend()
+        if self.scheduling_state is not None:
+            for req in can_run_list:
+                if req.extend_batch_idx == 1 and not req.retracted_stain:
+                    self.scheduling_state.record_prefix_match(req.rid, req.cached_tokens)
 
         if self.tp_worker.model_runner.prefill_aware_swa:
             for req in can_run_list:
@@ -4449,6 +4516,8 @@ class Scheduler(
                 self.beam_coordinator.retire_group(req)
                 req.update_finish_state(0)
                 if not req.scheduling_disabled:
+                    if self.scheduling_state is not None:
+                        self.scheduling_state.record_engine_terminal(req)
                     req.scheduling_disabled = True
                     self.policy.trigger_event(SchedulingEvent.DISABLE, req=req)
 
@@ -5050,6 +5119,8 @@ class Scheduler(
 
         for req in batch.reqs:
             if req.finished() and not req.scheduling_disabled:
+                if self.scheduling_state is not None:
+                    self.scheduling_state.record_engine_terminal(req)
                 req.scheduling_disabled = True
                 self.policy.trigger_event(SchedulingEvent.DISABLE, req=req)
 
@@ -6358,6 +6429,13 @@ def run_scheduler_process(
                 pass
     finally:
         if scheduler is not None:
+            if (
+                scheduler.scheduling_state is not None
+                and scheduler.scheduling_state.shadow is not None
+            ):
+                scheduler.scheduling_state.shadow.close()
+            if scheduler.scheduling_agent is not None:
+                scheduler.scheduling_agent.close()
             # FPM has a background ZMQ publisher thread that needs explicit
             # teardown to flush queued metrics and close the socket cleanly.
             scheduler.metrics_reporter._shutdown_fpm()

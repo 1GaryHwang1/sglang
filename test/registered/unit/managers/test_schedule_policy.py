@@ -43,6 +43,9 @@ class TestSchedulePolicyHRRN(CustomTestCase):
                 enable_hierarchical_cache=True,
                 enable_priority_scheduling=False,
                 schedule_low_priority_values_first=False,
+                kv_capacity_tokens=4096,
+                kv_free_tokens=4096,
+                kv_evictable_tokens=0,
                 running_reqs=(),
             ),
         )
@@ -108,6 +111,9 @@ class TestShortestPrefillFirst(CustomTestCase):
                 enable_hierarchical_cache=True,
                 enable_priority_scheduling=False,
                 schedule_low_priority_values_first=False,
+                kv_capacity_tokens=4096,
+                kv_free_tokens=4096,
+                kv_evictable_tokens=0,
                 running_reqs=(),
             ),
         )
@@ -221,9 +227,18 @@ class TestSchedulingEngineView(unittest.TestCase):
             enable_hierarchical_cache=False,
             enable_priority_scheduling=False,
             schedule_low_priority_values_first=False,
+            kv_capacity_tokens=4096,
+            kv_free_tokens=4096,
+            kv_evictable_tokens=0,
             running_reqs=(),
         )
         self.policy = SchedulePolicy("fcfs", engine_view=self.engine_view)
+
+    def test_snapshot_contains_configuration_only(self):
+        snapshot = self.policy.policy.snapshot()
+        self.assertEqual(snapshot.name, "fcfs")
+        self.assertEqual(snapshot.parameters, {"enable_priority_scheduling": False})
+        self.assertTrue(snapshot.source_ref.endswith("fcfs:rank"))
 
     def test_existing_and_new_requests_use_their_initialization_view(self):
         existing = _make_req("existing", "a", [1])

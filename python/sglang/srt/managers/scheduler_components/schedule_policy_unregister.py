@@ -24,6 +24,10 @@ def handle_schedule_policy_unregister(
     unregister_policy_name = recv_req.policy_name.strip().lower()
 
     try:
+        state = scheduler.scheduling_state
+        shadow = state.shadow if state is not None else None
+        if shadow and shadow.previous and shadow.previous.name == unregister_policy_name:
+            raise ValueError("Policy is retained as the active rollout rollback target")
         scheduler.policy.unregister(unregister_policy_name)
     except ValueError as e:
         logger.warning(

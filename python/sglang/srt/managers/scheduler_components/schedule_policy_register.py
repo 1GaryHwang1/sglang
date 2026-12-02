@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import json
 import logging
 import sys
 from pathlib import Path
@@ -15,6 +17,7 @@ from sglang.srt.managers.io_struct import (
 from sglang.srt.managers.scheduler_components.schedule_events import (
     SchedulingEvent,
 )
+from sglang.srt.observability.scheduling_state import PolicySnapshot
 
 if TYPE_CHECKING:
     from sglang.srt.managers.scheduler import Scheduler
@@ -40,6 +43,14 @@ def handle_schedule_policy_register(
             new_register_schedule_policy=register_policy_name,
         )
 
+    if recv_req.window_token is not None:
+        state = scheduler.scheduling_state
+        if (
+            state is None or state.shadow is None
+            or not state.shadow.accepts(recv_req.window_token)
+        ):
+            return _fail("window decision expired or current policy changed")
+
     if scheduler._schedule_policy_register_in_progress:
         return _fail("another schedule policy register is already in progress")
 
@@ -54,6 +65,17 @@ def handle_schedule_policy_register(
             raise ValueError("register_path must point to a Python file")
 
         if register_policy_name in scheduler.policy.policy_registry:
+            existing = scheduler.policy.policy_registry[register_policy_name].snapshot()
+            if (
+                recv_req.source_sha256 is not None
+                and existing.version == recv_req.source_sha256
+                and existing.source_ref == f"{path}:{recv_req.rank_fn_name}"
+            ):
+                return SchedulePolicyRegisterReqOutput(
+                    success=True,
+                    message="already registered",
+                    new_register_schedule_policy=register_policy_name,
+                )
             raise ValueError(f"Policy name already registered: {register_policy_name}")
 
         if not recv_req.register_path.strip():
@@ -66,7 +88,11 @@ def handle_schedule_policy_register(
 
         module = importlib.util.module_from_spec(spec)
         sys.modules[module_name] = module
-        spec.loader.exec_module(module)
+        source = path.read_bytes()
+        digest = hashlib.sha256(source).hexdigest()
+        if recv_req.source_sha256 is not None and digest != recv_req.source_sha256:
+            raise ValueError("Policy source differs from the evaluated version")
+        exec(compile(source, str(path), "exec", dont_inherit=True), module.__dict__)
 
         rank_fn = getattr(module, recv_req.rank_fn_name, None)
         if not callable(rank_fn):
@@ -80,6 +106,17 @@ def handle_schedule_policy_register(
             if hasattr(module, event.value)
         }
 
+        # Only explicitly published configuration goes into the agent snapshot.
+        parameters = getattr(module, "POLICY_PARAMETERS", {})
+        if not isinstance(parameters, dict):
+            raise ValueError("POLICY_PARAMETERS must be a JSON object")
+        snapshot = PolicySnapshot(
+            name=register_policy_name,
+            version=digest,
+            source_ref=f"{path}:{recv_req.rank_fn_name}",
+            parameters=json.loads(json.dumps(parameters, allow_nan=False)),
+        )
+
         if scheduler.enable_overlap:
             while scheduler.result_queue:
                 batch, result = scheduler.result_queue.popleft()
@@ -92,6 +129,7 @@ def handle_schedule_policy_register(
             rank_fn,
             initialize_request_fn=initialize_request_fn,
             initialize_policy_fn=initialize_policy_fn,
+            registered_snapshot=snapshot,
             hooks=hooks,
         )
 

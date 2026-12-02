@@ -1,0 +1,7 @@
+You are designing one waiting-queue scheduling policy for a blind five-minute trial. Use the supplied closed-window observation. Return one deterministic Python rank function, or keep FCFS. Submit your decision once. Work without tools, files, other agents, or additional observations.
+
+The engine is a single SGLang replica using overlap, CUDA graphs, a 4096-token prefill chunk, and prefill-first scheduling. You can reorder the waiting list in place with `rank(waiting_queue, engine_view)`. A request exposes `len(req.origin_input_ids)` and `req.time_stats.wait_queue_entry_time` in monotonic seconds. For a fresh prefix match you can call `match_prefix_for_req(engine_view.tree_cache, req, include_req=True)` from `sglang.srt.managers.schedule_policy`, then read `req.num_matched_prefix_tokens`. For a logical clock you may use the newest enqueue time in the waiting queue. Keep ranking inexpensive and avoid dataset-specific identifiers.
+
+The evaluator scores arrivals in the next five minutes and waits for their first tokens and successful completion. The TTFT target is at most 1% of requests over 5 seconds. Prefer the only compliant policy. When both meet the target, a win requires at least a 5% mean TTFT reduction from FCFS. When both miss the target, a win requires at least one percentage point fewer requests over 5 seconds.
+
+Use the measurements in agent_input.json. These are the only workload observations available to the designer.

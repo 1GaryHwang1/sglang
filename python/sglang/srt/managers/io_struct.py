@@ -2182,6 +2182,10 @@ class PdRoleSwitchReqOutput(BaseReq, kw_only=True):
 class SchedulePolicySwitchReqInput(BaseReq, kw_only=True):
     # Target policy; "" is an invalid sentinel rejected by the handler.
     new_schedule_policy: str
+    window_token: Optional[str] = None
+    target_version: Optional[str] = None
+    target_source_ref: Optional[str] = None
+    restore_previous: bool = False
 
 
 class SchedulePolicySwitchReqOutput(BaseReq, kw_only=True):
@@ -2199,6 +2203,8 @@ class SchedulePolicyRegisterReqInput(BaseReq, kw_only=True):
     policy_name: str = ""
     # The rank function name remains configurable.
     rank_fn_name: str = ""
+    source_sha256: Optional[str] = None
+    window_token: Optional[str] = None
 
 
 class SchedulePolicyRegisterReqOutput(BaseReq, kw_only=True):

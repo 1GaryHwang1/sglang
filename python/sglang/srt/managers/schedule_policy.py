@@ -80,6 +80,8 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     zero_match_result,
 )
 from sglang.srt.mem_cache.radix_cache import RadixKey, TreeNode
+from sglang.srt.observability.scheduling_state import PolicySnapshot
+from sglang.version import __version__
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
@@ -240,6 +242,9 @@ class PolicyEntry:
         compare=False,
         repr=False,
     )
+    registered_snapshot: Optional[PolicySnapshot] = field(
+        default=None, compare=False, repr=False
+    )
 
     def rank(self, waiting_queue: List[Req], *args, **kwargs) -> None:
         if "request_data" in self.rank_fn_parameters:
@@ -247,6 +252,34 @@ class PolicyEntry:
         if "policy_data" in self.rank_fn_parameters:
             kwargs.setdefault("policy_data", self.policy_data)
         self.rank_fn(waiting_queue, *args, **kwargs)
+
+    def snapshot(self) -> PolicySnapshot:
+        if self.registered_snapshot is not None:
+            return self.registered_snapshot
+
+        # Built-ins use the installed module and its effective ranking settings.
+        parameters = {}
+        if hasattr(self.policy_data, "enable_priority_scheduling"):
+            parameters["enable_priority_scheduling"] = (
+                self.policy_data.enable_priority_scheduling
+            )
+            if self.policy_data.enable_priority_scheduling:
+                parameters["schedule_low_priority_values_first"] = (
+                    self.policy_data.priority_sign == 1
+                )
+        module = inspect.getmodule(self.rank_fn)
+        for key in (
+            "IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD",
+            "IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD",
+        ):
+            if hasattr(module, key):
+                parameters[key] = getattr(module, key)
+        return PolicySnapshot(
+            name=self.name,
+            version=__version__,
+            parameters=parameters,
+            source_ref=f"{self.rank_fn.__module__}:{self.rank_fn.__qualname__}",
+        )
 
     def initialize_request(
         self, 
@@ -342,6 +375,7 @@ class SchedulePolicy:
             *, 
             initialize_request_fn: Optional[Callable[..., Any]] = None,
             initialize_policy_fn: Optional[Callable[..., Any]] = None,
+            registered_snapshot: Optional[PolicySnapshot] = None,
             hooks: Optional[
                 dict[SchedulingEvent, Callable[..., None]]
             ] = None
@@ -415,6 +449,7 @@ class SchedulePolicy:
 
         entry = PolicyEntry(
             name=name,
+            registered_snapshot=registered_snapshot,
             rank_fn=rank_fn,
             rank_fn_parameters=tuple(rank_fn_parameters),
             initialize_request_fn=initialize_request_fn,

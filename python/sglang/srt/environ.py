@@ -323,6 +323,10 @@ class Envs:
     # they reference a larger mmap-backed checkpoint storage.
     SGLANG_MOE_COPY_WEIGHT_VIEWS_BEFORE_H2D = EnvBool(False)
     SGLANG_LOAD_SNAPSHOT_USE_ZMQ = EnvBool(False)
+    # Importable module:callable receiving one scheduling snapshot every five minutes.
+    SGLANG_SCHEDULING_AGENT_CALLBACK = EnvStr("")
+    # Path to the online shadow proposer, timing profile and JSONL output settings.
+    SGLANG_SCHEDULING_SHADOW_CONFIG = EnvStr("")
     SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN = EnvBool(False)
     HF_HUB_DISABLE_XET = EnvBool(False)
     # In seconds. If a warmup forward batch takes longer than this, the server will crash to prevent hanging.
