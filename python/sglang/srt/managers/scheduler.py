@@ -1344,6 +1344,9 @@ class Scheduler(
             self.chunked_prefill_size = None
         elif self.chunked_prefill_size is not None and self.chunked_prefill_size <= 0:
             self.chunked_prefill_size = None
+        self.startup_chunked_prefill_size = self.chunked_prefill_size
+        self.startup_max_prefill_tokens = self.max_prefill_tokens
+        self.running_request_limit = self.max_running_requests
         self.chunked_req = None
         self._pending_chunked_abort_req = None
         self.is_mixed_chunk = (
@@ -2480,7 +2483,7 @@ class Scheduler(
             server_args=self.server_args,
             # The worker reports logical DCP capacity; add KV shard widening.
             max_total_num_tokens=self.max_total_num_tokens * self.kv_shard_widening,
-            max_running_requests=self.max_running_requests,
+            get_running_limit=self.get_running_request_limit,
             pool_stats_observer=self.pool_stats_observer,
             tp_worker=self.tp_worker,
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
@@ -4011,13 +4014,23 @@ class Scheduler(
 
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
 
+    def get_running_request_limit(self) -> int:
+        """Live per-DP admission ceiling, including the single-stage microbatch cap."""
+        parallel = get_parallel()
+        if parallel.pp_size == 1:
+            return min(self.running_request_limit, parallel.pp_max_micro_batch_size)
+        return self.running_request_limit
+
     def get_num_allocatable_reqs(
         self,
         running_bs: int,
         beam_width: Optional[int] = None,
         running_batch: Optional[ScheduleBatch] = None,
     ) -> int:
-        pp_budget = get_parallel().pp_max_micro_batch_size - running_bs
+        pp_budget = (
+            min(get_parallel().pp_max_micro_batch_size, self.running_request_limit)
+            - running_bs
+        )
         available = self.req_to_token_pool.available_size()
 
         active_batch = running_batch or self.running_batch
@@ -4160,6 +4173,13 @@ class Scheduler(
             if dynamic_size is not None:
                 chunked_prefill_size = dynamic_size
 
+        # A live chunk decrease can leave no space for a prefill page after
+        # charging the decode rows. Run this prefill separately in that case.
+        mix_this_batch = self.is_mixed_chunk and (
+            chunked_prefill_size - running_bs >= self.page_size
+            and self.max_prefill_tokens > running_bs
+        )
+
         # Prefill policy
         # Get BLOCK_M from the backend for tile-budget admission logic
         attn_backend = self.tp_worker.model_runner.attn_backend
@@ -4176,10 +4196,10 @@ class Scheduler(
             self.new_token_ratio_tracker.current,
             self.max_prefill_tokens,
             chunked_prefill_size,
-            running_bs if self.is_mixed_chunk else 0,
+            running_bs if mix_this_batch else 0,
             self.priority_scheduling_preemption_threshold,
             max_prefill_bs=int(self.max_prefill_bs),
-            max_running_requests=self.max_running_requests,
+            max_running_requests=self.running_request_limit,
             prefill_max_requests=get_schedule().prefill_max_requests,
             prefill_delayer_single_pass=prefill_delayer_single_pass,
             dllm_config=self.dllm_config,
@@ -4245,8 +4265,11 @@ class Scheduler(
                     running_batch.batch_is_full = True
 
             if running_batch.batch_is_full:
-                if not self.enable_priority_preemption or not adder.preempt_to_schedule(
-                    req
+                # A live limit below the number already running drains naturally.
+                if (
+                    running_bs > self.running_request_limit
+                    or not self.enable_priority_preemption
+                    or not adder.preempt_to_schedule(req)
                 ):
                     break
 
@@ -4396,7 +4419,7 @@ class Scheduler(
 
         # Mixed-style chunked prefill
         if (
-            self.is_mixed_chunk
+            mix_this_batch
             and not running_batch.is_empty()
             and not (new_batch.return_logprob or running_batch.return_logprob)
             # mix_with_running cats input_ids but not input_embeds — shapes would mismatch
@@ -5559,7 +5582,8 @@ class Scheduler(
         )
         ret["memory_usage"] = memory_usage
         ret["startup_time"] = self.startup_time
-        ret["effective_max_running_requests_per_dp"] = self.max_running_requests
+        ret.update(schedule_policy_switch.current_knobs(self))
+        ret["effective_max_running_requests_per_dp"] = ret["max_running_requests"]
         # PD role switch: report this instance's role and the decode CUDA graph
         # batch sizes it captured, which a router feeds back as
         # PdRoleSwitchReqInput.decode_cuda_graph_bs. Unset until

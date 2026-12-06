@@ -1599,7 +1599,7 @@ async def pd_role_switch(
 async def schedule_policy_switch(
     obj: Annotated[SchedulePolicySwitchReqInput, Body()], request: Request
 ):
-    """Switch this scheduler's schedule policy at runtime."""
+    """Apply a scheduling policy and/or batch and cache settings at runtime."""
     try:
         result = await _global_state.tokenizer_manager.schedule_policy_switch(obj, request)
     except Exception as e:

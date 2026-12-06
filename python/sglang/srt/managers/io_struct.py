@@ -48,7 +48,7 @@ import numpy as np
 import torch
 import zmq
 import zmq.asyncio
-from pydantic import PlainValidator
+from pydantic import PlainValidator, StrictBool, StrictInt
 
 from sglang.srt.beam_search.types import BeamSearchSequence
 from sglang.srt.environ import envs
@@ -2179,13 +2179,17 @@ class PdRoleSwitchReqOutput(BaseReq, kw_only=True):
     safe_to_restore: bool = False
 
 
-class SchedulePolicySwitchReqInput(BaseReq, kw_only=True):
-    # Target policy; "" is an invalid sentinel rejected by the handler.
-    new_schedule_policy: str
+class SchedulePolicySwitchReqInput(BaseReq, kw_only=True, forbid_unknown_fields=True):
+    new_schedule_policy: Optional[str] = None
     window_token: Optional[str] = None
     target_version: Optional[str] = None
     target_source_ref: Optional[str] = None
     restore_previous: bool = False
+    chunked_prefill_size: Optional[StrictInt] = None
+    max_prefill_tokens: Optional[StrictInt] = None
+    max_running_requests: Optional[StrictInt] = None
+    enable_mixed_chunk: Optional[StrictBool] = None
+    radix_eviction_policy: Optional[str] = None
 
 
 class SchedulePolicySwitchReqOutput(BaseReq, kw_only=True):
@@ -2193,6 +2197,8 @@ class SchedulePolicySwitchReqOutput(BaseReq, kw_only=True):
     message: str = ""
     old_schedule_policy: str = ""
     new_schedule_policy: str = ""
+    old_config: Optional[Dict[str, Any]] = None
+    new_config: Optional[Dict[str, Any]] = None
 
 
 class SchedulePolicyRegisterReqInput(BaseReq, kw_only=True):

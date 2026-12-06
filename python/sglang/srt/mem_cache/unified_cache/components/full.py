@@ -47,18 +47,12 @@ class FullComponent(TreeComponent):
         super().__init__(cache, params)
         # HiCache state: set to host KV pool when HiCache enabled
         self._full_kv_pool_host = None
-        # Lazy bind eviction strategy since tree core is initialized after component init.
-        self.session_ref_eviction_strategy = (
-            self._session_ref_eviction_strategy
-            if cache.enable_session_radix_cache
-            else None
-        )
 
-    def _ensure_eviction_strategy(self) -> None:
-        if self.session_ref_eviction_strategy is None:
-            self.session_ref_eviction_strategy = (
-                self.tree_core.eviction_strategy.get_priority
-            )
+    @property
+    def session_ref_eviction_strategy(self):
+        if self.cache.enable_session_radix_cache:
+            return self._session_ref_eviction_strategy
+        return self.tree_core.eviction_strategy.get_priority
 
     def _dec_session_coverage(self, session_id: str, leaf: UnifiedTreeNode) -> None:
         node = leaf
@@ -192,11 +186,11 @@ class FullComponent(TreeComponent):
         return ref > 0, ref, self.tree_core.eviction_strategy.get_priority(node)
 
     def _evict_device_start(self, request_cnt: int) -> None:
-        self._ensure_eviction_strategy()
+        priority = self.session_ref_eviction_strategy
         self._evict_device_request_cnt = request_cnt
         self._evict_device_last_node = None
         self._evict_device_heap = [
-            (self.session_ref_eviction_strategy(n), n)
+            (priority(n), n)
             for n in self.tree_core.evictable_device_leaves
         ]
         heapq.heapify(self._evict_device_heap)
@@ -239,9 +233,9 @@ class FullComponent(TreeComponent):
         host_frees: dict[ComponentType, list[torch.Tensor]],
     ) -> None:
         """Evict host leaves to free KV host pool space."""
-        self._ensure_eviction_strategy()
+        priority = self.session_ref_eviction_strategy
         heap = [
-            (self.session_ref_eviction_strategy(n), n)
+            (priority(n), n)
             for n in self.tree_core.evictable_host_leaves
         ]
         heapq.heapify(heap)
@@ -257,7 +251,7 @@ class FullComponent(TreeComponent):
             ):
                 heapq.heappush(
                     heap,
-                    (self.session_ref_eviction_strategy(x.parent), x.parent),
+                    (priority(x.parent), x.parent),
                 )
 
     def acquire_component_lock(

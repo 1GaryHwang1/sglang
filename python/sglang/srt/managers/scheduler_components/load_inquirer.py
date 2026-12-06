@@ -34,7 +34,7 @@ class SchedulerLoadInquirer:
     disaggregation_mode: DisaggregationMode
     server_args: ServerArgs
     max_total_num_tokens: int
-    max_running_requests: int
+    get_running_limit: Callable[[], int]
     pool_stats_observer: SchedulerPoolStatsObserver
     tp_worker: BaseTpWorker
     token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator
@@ -225,7 +225,7 @@ class SchedulerLoadInquirer:
             num_active_tokens=num_active_tokens,
             num_prealloc_ready_tokens=num_prealloc_ready_tokens,
             max_total_num_tokens=self.max_total_num_tokens,
-            max_running_requests=self.max_running_requests,
+            max_running_requests=self.get_running_limit(),
             token_usage=round(kv_token_usage, 4),
             gen_throughput=round(stats.gen_throughput, 2),
             cache_hit_rate=round(stats.cache_hit_rate, 4),

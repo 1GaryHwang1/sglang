@@ -718,6 +718,67 @@ class TestUnifiedRadixAllocationEvictionRealComponents(CustomTestCase):
             params.mamba_value = req.kv.mamba_pool_idx.unsqueeze(0)
         cache.insert(params)
 
+    def test_live_lru_lfu_switch_preserves_prefixes_and_changes_victim(self):
+        from sglang.srt.disaggregation.utils import DisaggregationMode
+        from sglang.srt.managers.io_struct import SchedulePolicySwitchReqInput
+        from sglang.srt.managers.scheduler_components.schedule_policy_switch import (
+            handle_schedule_policy_switch,
+        )
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        cache, allocator, pool = build_fixture(
+            CacheConfig(), tree_core_backend="python"
+        )
+        entry = SimpleNamespace(name="fcfs")
+        scheduler = SimpleNamespace(
+            policy=SimpleNamespace(
+                policy=entry, _validate_and_adjust_policy=lambda *_: entry
+            ),
+            tree_cache=cache,
+            chunked_prefill_size=64,
+            max_prefill_tokens=128,
+            startup_max_prefill_tokens=128,
+            get_running_request_limit=lambda: 4,
+            max_running_requests=4,
+            is_mixed_chunk=False,
+            running_batch=None,
+            last_batch=None,
+            scheduling_state=None,
+            disaggregation_mode=DisaggregationMode.NULL,
+            is_generation=True,
+            dllm_config=None,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            _schedule_policy_switch_in_progress=False,
+        )
+
+        def insert(seq):
+            self._insert(cache, allocator, pool, seq)
+
+        def cached(seq):
+            return len(
+                cache.match_prefix(
+                    MatchPrefixParams(key=RadixKey(array("q", seq)))
+                ).device_indices
+            )
+
+        hot, cold, warmup = [1, 2], [3, 4], [5, 6]
+        insert(warmup)
+        cache.evict(EvictParams(num_tokens=2))
+        for _ in range(3):
+            insert(hot)
+        for target in ("lfu", "lru"):
+            insert(cold)
+            result = handle_schedule_policy_switch(
+                scheduler, SchedulePolicySwitchReqInput(radix_eviction_policy=target)
+            )
+            self.assertTrue(result.success, result.message)
+            self.assertEqual(cached(hot), 2)
+            self.assertEqual(cached(cold), 2)  # cold was accessed most recently
+            cache.evict(EvictParams(num_tokens=2))
+            expected = (2, 0) if target == "lfu" else (0, 2)
+            self.assertEqual((cached(hot), cached(cold)), expected)
+        cache.sanity_check()
+
     def _build_internal_chain(self, component_type, enable_session_radix_cache):
         cfg = (
             CacheConfig(

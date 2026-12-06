@@ -95,7 +95,9 @@ def msgspec_struct_pydantic_core_schema(cls: type[msgspec.Struct], handler):
     typed_dict_schema = core_schema.typed_dict_schema(
         fields,
         cls_name=cls.__name__,
-        extra_behavior="ignore",
+        extra_behavior=(
+            "forbid" if cls.__struct_config__.forbid_unknown_fields else "ignore"
+        ),
         ref=cls.__name__,
     )
 

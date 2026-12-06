@@ -132,6 +132,10 @@ class TestSchedulingRollout(unittest.TestCase):
             tree_cache=tree,
             scheduling_state=self.state,
             schedule_policy="fcfs",
+            chunked_prefill_size=512,
+            max_prefill_tokens=1024,
+            get_running_request_limit=lambda: 8,
+            is_mixed_chunk=False,
             _schedule_policy_register_in_progress=False,
             _schedule_policy_switch_in_progress=False,
             _schedule_policy_switch_sequence=0,
@@ -144,7 +148,14 @@ class TestSchedulingRollout(unittest.TestCase):
         s = self.make_scheduler()
 
         def switch(name, token, **kw):
-            with patch.object(schedule_policy_switch, "get_context"):
+            with (
+                patch.object(schedule_policy_switch, "get_context"),
+                patch.object(
+                    schedule_policy_switch,
+                    "get_memory",
+                    return_value=SimpleNamespace(radix_eviction_policy="lru"),
+                ),
+            ):
                 return schedule_policy_switch.handle_schedule_policy_switch(
                     s,
                     SchedulePolicySwitchReqInput(
