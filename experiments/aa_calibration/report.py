@@ -376,7 +376,7 @@ def report(root):
     )
     para(
         "**完整词典序回放**。以下使用建议窗长、门槛、token 与 δ=.01。先过可比性门禁，再算三项护栏、30 s 尾追与收益。"
-        "双方仍违约时，优先减少违约项数。项集相同时要求旧主违约率相对下降 ≥20%，且新上界低于旧下界，才判尽力改善。"
+        "双方仍违约时，TTFT 项同时计入归一化等待程度与超预算概率，综合严重度 U 降低至少 20% 才转正。"
     )
     table(
         [
@@ -388,7 +388,7 @@ def report(root):
         ],
         (verdict_row(r, w, decisions) for r in REGIMES),
     )
-    accepted_rows = [a for a in decisions if a["width"]==w and a["unit"]=="token" and a["delta"]==.01 and a["decision"] in ("repair","fewer_breaches","smaller_breach")]
+    accepted_rows = [a for a in decisions if a["width"]==w and a["unit"]=="token" and a["delta"]==.01 and a["decision"] in ("repair","severity_gain")]
     for a in accepted_rows:
         lookup = {q["target"]:q for q in read(f"{a['regime']}/windows.json") if q["width"]==w}
         first, second = lookup[a["old"]], lookup[a["new"]]
@@ -538,7 +538,7 @@ def verdict_row(r, width, data):
         and x["unit"] == "token"
         and x["delta"] == 0.01
     )
-    returns = counts["fewer_breaches"] + counts["smaller_breach"]
+    returns = counts["severity_gain"]
     unknown = counts["incomparable"] + counts["inconclusive"]
     wins = counts["gain"] + counts["repair"] + returns
     return [

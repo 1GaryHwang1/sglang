@@ -79,6 +79,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchPrefixParams,
     zero_match_result,
 )
+from sglang.srt.mem_cache.prefill_budget import PrefillBudget
 from sglang.srt.mem_cache.radix_cache import RadixKey, TreeNode
 from sglang.srt.observability.scheduling_state import PolicySnapshot
 from sglang.version import __version__
@@ -1156,6 +1157,17 @@ class PrefillAdder:
             is_chunked_continuation=True,
             compute_charge=req.extend_range.length if self.exact_chunk_fill else None,
         )
+
+        # SPF may admit shorter requests alongside a capped continuation. Hold
+        # its remaining dense KV in the total budget until the next pass.
+        if (
+            truncated
+            and self.chunked_req_limit is not None
+            and type(self.memory_budget) is PrefillBudget
+        ):
+            self.memory_budget.total_offset += self.ceil_paged_tokens(
+                cand_extend_input_len - new_len
+            ) + min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
 
         # Return if chunked prefill not finished
         return req if truncated else None

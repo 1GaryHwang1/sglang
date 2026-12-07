@@ -5,7 +5,11 @@ import json
 import math
 from itertools import pairwise
 from pathlib import Path
-from statistics import NormalDist, fmean
+from statistics import fmean
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from online_tuner.deb import Score, bounded, lower
 
 from prepare import WIDTHS
 from traces import write
@@ -19,16 +23,6 @@ ALPHA = dict(token=0.01, step=0.01, request=0.01, engine_step=0.01, ttft=0.05, r
 BASE_THETA = (0.1, 0.1, 0.05, 0.05, 0.05, 0.05)
 SCALES = (0.25, 0.4, 0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3, 4, 6, 8)
 RISK = 0.05
-
-
-def lower(k, n, delta):
-    p = k / n
-    if k == 0 or delta == 0:
-        return p
-    z = NormalDist().inv_cdf(1 - delta)
-    return (
-        p + z * z / (2 * n) - z * math.sqrt((p * (1 - p) + z * z / (4 * n)) / n)
-    ) / (1 + z * z / n)
 
 
 def flags(w, unit, delta):
@@ -70,26 +64,27 @@ def performance(old, new, threshold, grace):
 
 
 def verdict(old, new, unit, delta, threshold, grace):
-    was, now = flags(old, unit, delta), flags(new, unit, delta)
-    if not now and not was:
-        return performance(old, new, threshold, grace)
-    if not now:
-        return "repair" if repair(old, new, unit, delta) else "insufficient_repair"
-    if not was:
-        return "new_breach"
-    if len(now) < len(was):
-        return "fewer_breaches"
-    # At equal count, require the *same* violated guards, a material reduction of
-    # the worst old normalized rate, and separated one-sided score bounds.
-    if len(now) == len(was) and now == was:
-        m = max(sorted(was), key=lambda k: rate(old, k) / ALPHA[k])
-        ko, no = old[m]
-        kn, nn = new[m]
-        if rate(new, m) <= 0.8 * rate(old, m) and 1 - lower(nn - kn, nn, delta) < lower(
-            ko, no, delta
-        ):
-            return "smaller_breach"
-    return "still_breached"
+    cutoff = new["close"] + {"close": 0, "15": 15, "30": 30, "full": math.inf}[grace]
+
+    def at(w):
+        k = w["ttft_k_close"]
+        sq = w["arrivals"] * w["j_close"] ** 2
+        pending = undecided = 0
+        for _, arrived, first, budget in w["frozen"]:
+            initial = (w["close"] - arrived) / budget
+            current = (min(cutoff, first) - arrived) / budget
+            sq += current**2 - initial**2
+            k += int(current > 2) - int(initial > 2)
+            pending += first > cutoff
+            undecided += first > cutoff and current <= 2
+        return Score(
+            {"token": w[unit], "ret": w["ret"], "ttft": (k, w["arrivals"])},
+            math.sqrt(sq / w["arrivals"]),
+            pending,
+            undecided,
+        )
+
+    return bounded(at(old), at(new), delta, threshold)
 
 
 def load(root, name, r):

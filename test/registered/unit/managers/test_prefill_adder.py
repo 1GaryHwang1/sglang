@@ -206,6 +206,23 @@ class TestPrefillAdder(CustomTestCase):
             self.create_running_batch(), page_size=256, rem_chunk_tokens=chunk_tokens
         )
 
+    def test_capped_continuation_reserves_dense_kv_for_next_pass(self):
+        # Only the capped continuation reserves future input. A completed
+        # prefill reserves its decode allowance through the ordinary path.
+        for cap, length, expected_held in (
+            (512, 1800, 1536 + 4),
+            (None, 1800, 0),
+            (512, 256, 4),
+        ):
+            with self.subTest(cap=cap, length=length):
+                adder = self.create_shortest_prefill_adder(chunk_tokens=1024)
+                req = self.create_shared_req("long")
+                req.full_untruncated_fill_ids = list(range(length))
+                adder.chunked_req_limit = cap
+                adder.add_chunked_req(req)
+                budget = adder.memory_budget
+                self.assertEqual(budget.total_offset - budget.current_offset, expected_held)
+
     def test_shortest_prefill_reserves_space_for_complete_waiting_requests(self):
         adder = self.create_shortest_prefill_adder()
         policy = SchedulePolicy(
@@ -215,6 +232,9 @@ class TestPrefillAdder(CustomTestCase):
                 enable_hierarchical_cache=True,
                 enable_priority_scheduling=False,
                 schedule_low_priority_values_first=False,
+                kv_capacity_tokens=32768,
+                kv_free_tokens=32768,
+                kv_evictable_tokens=0,
                 running_reqs=(),
             ),
         )

@@ -24,7 +24,11 @@ def stage(root, repo):
             )
 
 """
-    modified = original.replace(marker, charge + marker)
+    modified = (
+        original
+        if "cand_extend_input_len - new_len" in original
+        else original.replace(marker, charge + marker)
+    )
     compile(modified, str(source), "exec")
     dest = root / "isolated-spf"
     dest.mkdir(exist_ok=True)
