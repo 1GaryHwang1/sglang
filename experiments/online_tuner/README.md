@@ -39,3 +39,51 @@ python3 -m experiments.online_tuner.smoke --agent-mode gpt --gpu 0
 ```bash
 python3 -m experiments.online_tuner.report /path/to/online-tuner-run
 ```
+
+## 长周期静态基准
+
+以下命令在宿主机仓库根目录执行。每个静态配置使用独立容器，统一预热、清缓存并设置旋钮，随后连续回放。重建时使用新目录，默认生成参数对应 v1 的两条冻结轨迹。
+
+```bash
+rebuild_dir=$(mktemp -d)
+python3 -m experiments.online_tuner.benchmarks generate suite1_diurnal --root "$rebuild_dir"
+python3 -m experiments.online_tuner.benchmarks generate suite2_bailian --root "$rebuild_dir"
+python3 -m experiments.online_tuner.benchmarks drift "$rebuild_dir/suite2_bailian"
+python3 -m experiments.online_tuner.benchmarks verify "$rebuild_dir/suite2_bailian"
+python3 -m experiments.online_tuner.benchmark_static --help
+python3 -m experiments.online_tuner.benchmark_report
+python3 -m experiments.online_tuner.benchmarks freeze
+```
+
+`calibrate-trace D RATE` 和 `calibrate-trace C RATE` 生成 900 秒校准流。对新目录使用 `generate suite1_diurnal --d-rate RATE --c-rate RATE`，与冻结版对照时可加 `--no-spike --output suite1_no_spike`。速率、静态配置及可比结论见结果目录中的 `BENCHMARK_CALIBRATION_REPORT.md`。每个运行目录保留 `result.json` 的逐窗护栏分子/分母、原始遥测和请求时间序列。
+
+后续主实验与消融从 `frozen/<suite>/trace.jsonl` 取数。`frozen.json` 记录通过校准的原始目录和 SHA-256。以下命令从冻结 manifest 在新目录复现相同字节的轨迹。
+
+```bash
+results=/home/hrx/sglang-trace-results/benchmarks-v1
+python3 -m experiments.online_tuner.benchmarks generate suite2_bailian \
+  --from-manifest "$results/frozen/suite2_bailian/manifest.json" --output reproduced_bailian
+```
+
+## 冻结套件主实验
+
+从仓库根目录运行。每次执行先核对冻结轨迹的 SHA-256，然后在干净的容器内预热、清缓存、设定初始配置，并连续发流。两条队列可在两张空闲 GPU 上同时启动。
+
+```bash
+python3 -m unittest experiments.online_tuner.test_online_tuner
+systemd-run --user --unit=suite1-main-gpu0 --working-directory="$PWD" --property=TasksMax=4096 /usr/bin/python3 -m experiments.online_tuner.run_suite1 --gpu 0
+systemd-run --user --unit=suite1-main-gpu1 --working-directory="$PWD" --property=TasksMax=4096 /usr/bin/python3 -m experiments.online_tuner.run_suite1 --gpu 1
+```
+
+每组在 `/home/hrx/sglang-trace-results/suite1-main-v1/` 下使用单独目录。重新执行同一命令时，参数匹配且产物摘要全部通过的组会跳过，未完成的目录会保存在 `previous-attempts/`。两个 GPT 方法均使用 `gpt-6.2-sol`；每次传输（含重试）的状态、耗时及提供方返回的 token 用量记录于 `agent.jsonl`。
+
+```bash
+python3 -m experiments.online_tuner.eval_suite --help
+python3 -m experiments.online_tuner.eval_suite --method static_cfg --static-name spf --gpu 1
+python3 -m experiments.online_tuner.eval_suite --method ours --no-history --gpu 0
+python3 -m experiments.online_tuner.eval_report
+```
+
+`ours` 支持 `--no-whitebox`、`--no-history`、`--no-watchdog` 与 `--no-switchback`。单次评测可传入 `--root`；回放生产轨迹时使用 `--suite suite2_bailian` 并指定对应结果目录。阶段 Oracle 仅适用于 Suite 1。
+
+Bandit 的 16 个臂见 `baselines.ARMS`。只接收在线的六维流量、合法性约束和标量奖励。合规奖励为 `1/(1+J₂)`，违约奖励为 `-1+1/(1+U)`，确认的熔断或 Tier-0 故障记为 −1，证据不足时跳过该候选的更新。各臂使用相同的零均值先验，时间折扣 0.95，流量权重使用六维标准化距离的高斯核，UCB 探索系数 0.5，打平顺序使用固定种子 42。

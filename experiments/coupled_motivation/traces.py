@@ -23,13 +23,14 @@ def write(path, obj):
     tmp.replace(path)
 
 
-def generate(directory, regime, rate, version=1):
+def generate(directory, regime, rate, version=1, *, seed=None, seconds=None):
     directory.mkdir(parents=True, exist_ok=True)
     trace = directory / f"{regime}-v{version}.jsonl"
     if trace.exists():
         raise FileExistsError(trace)
-    rng = random.Random(4200 + ord(regime))
-    n = round(DURATION * rate)
+    rng = random.Random(4200 + ord(regime) if seed is None else seed)
+    duration = DURATION if seconds is None else seconds
+    n = round(duration * rate)
     prefixes = [
         [100 + i] + [rng.randrange(3000, 9000) for _ in range(8191)] for i in range(8)
     ]
@@ -85,7 +86,7 @@ def generate(directory, regime, rate, version=1):
         regime=regime,
         version=version,
         rate=rate,
-        seconds=DURATION,
+        seconds=duration,
         requests=n,
         input_range=[min(lengths), max(lengths)],
         input_mean=mean(lengths),

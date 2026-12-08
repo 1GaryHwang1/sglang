@@ -4,6 +4,7 @@ import configparser
 import json
 import os
 import threading
+import time
 from concurrent.futures import Future, wait
 from math import hypot
 from pathlib import Path
@@ -94,11 +95,11 @@ def normalize(c):
     return c
 
 
-def validate(proposal, limits, blocked, old):
+def validate(proposal, limits, blocked, old, actions=ACTIONS, metrics=METRICS):
     c = normalize(proposal["candidate_config"])
     if c.keys() != ACTIONS.keys():
         raise ValueError("candidate must supply exactly the six knobs")
-    for key, choices in ACTIONS.items():
+    for key, choices in actions.items():
         if type(c[key]) is not type(choices[0]) or c[key] not in choices:
             raise ValueError(f"unsupported {key}={c[key]}")
         if key in limits and c[key] > limits[key]:
@@ -118,7 +119,7 @@ def validate(proposal, limits, blocked, old):
     if (
         not isinstance(p, dict)
         or not p
-        or any(k not in METRICS or v not in DIRECTIONS for k, v in p.items())
+        or any(k not in metrics or v not in DIRECTIONS for k, v in p.items())
     ):
         raise ValueError("invalid predicted effects")
     return c
@@ -188,7 +189,9 @@ def effects(old, new, predicted):
         actual = (
             "up"
             if delta[k] > tolerance
-            else "down" if delta[k] < -tolerance else "flat"
+            else "down"
+            if delta[k] < -tolerance
+            else "flat"
         )
         matches[k] = actual in direction.split("_or_")
     return (
@@ -203,7 +206,9 @@ def effects(old, new, predicted):
 
 
 class Agent:
-    def __init__(self, mode, model=None):
+    def __init__(self, mode, model=None, *, system=SYSTEM, on_call=None):
+        self.system = system
+        self.on_call = on_call
         config = configparser.ConfigParser(interpolation=None)
         if mode != "mock":
             config.read(
@@ -223,6 +228,27 @@ class Agent:
     def propose_online(self, obs, check_engine):
         if self.mode == "mock":
             return self.propose(obs)
+        import requests
+
+        for delay in (2, 5, 10, None):
+            try:
+                return self._online_attempt(obs, check_engine)
+            except requests.RequestException as exc:
+                status = exc.response.status_code if exc.response is not None else 0
+                transient = (
+                    isinstance(exc, (requests.Timeout, requests.ConnectionError))
+                    or status in (403, 429)
+                    or 500 <= status < 600
+                )
+                if delay is None or not transient:
+                    raise
+            deadline = time.monotonic() + delay
+            while (remaining := deadline - time.monotonic()) > 0:
+                check_engine()
+                time.sleep(min(remaining, 0.1))
+            check_engine()
+
+    def _online_attempt(self, obs, check_engine):
         # The engine watchdog remains interruptible during the external HTTP call.
         result = Future()
 
@@ -284,17 +310,33 @@ class Agent:
         payload = dict(
             model=self.model,
             messages=[
-                dict(role="system", content=SYSTEM),
+                dict(role="system", content=self.system),
                 dict(role="user", content=json.dumps(obs)),
             ],
             response_format={"type": "json_object"},
         )
-        response = requests.post(
-            url,
-            json=payload,
-            headers={"Authorization": "Bearer " + self.api_key},
-            timeout=(10, 60),
-            allow_redirects=False,
+        start = time.monotonic()
+        record = dict(
+            model=self.model, status=None, prompt_tokens=None, completion_tokens=None
         )
-        response.raise_for_status()
-        return json.loads(response.json()["choices"][0]["message"]["content"])
+        try:
+            response = requests.post(
+                url,
+                json=payload,
+                headers={"Authorization": "Bearer " + self.api_key},
+                timeout=(10, 60),
+                allow_redirects=False,
+            )
+            record["status"] = response.status_code
+            response.raise_for_status()
+            data = response.json()
+            usage = data.get("usage") or {}
+            for key in ("prompt_tokens", "completion_tokens"):
+                record[key] = usage.get(key)
+            return json.loads(data["choices"][0]["message"]["content"])
+        except Exception as exc:
+            record["error"] = type(exc).__name__
+            raise
+        finally:
+            if self.on_call:
+                self.on_call(dict(record, latency_ms=1000 * (time.monotonic() - start)))

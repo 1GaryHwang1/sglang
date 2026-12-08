@@ -3,6 +3,7 @@
 import time
 from math import hypot
 from .agent import ACTIONS, DIRECTIONS, METRICS, History, append, effects, validate
+from .baselines import OUTCOMES, POLICY_ACTIONS, scalar_reward, visible_history
 from .deb import ACCEPT, ALPHA, bounded, lower
 from .observation import TRIGGER, cosine, pooled, shift
 from .traffic import EngineError, Horizon
@@ -80,7 +81,17 @@ class Controller:
         k=5,
         min_requests=2,
         state_dir=None,
+        *,
+        policy_only=False,
+        whitebox=True,
+        watchdog=True,
+        switchback=True,
     ):
+        self.whitebox = whitebox
+        self.watchdog = watchdog
+        self.switchback = switchback
+        self.actions = POLICY_ACTIONS if policy_only else ACTIONS
+        self.metrics = METRICS if whitebox else METRICS & OUTCOMES
         self.io = io
         self.agent = agent
         self.root = root
@@ -146,7 +157,7 @@ class Controller:
         prev = set()
         for i in range(1, 9):
             self.io.wait(start + 15 * i)
-            if base and label.startswith("New"):
+            if self.watchdog and base and label.startswith("New"):
                 v = self.view(((start + 15 * (i - 1), start + 15 * i),), "watch")
                 if v:
                     danger = disaster(base, v, self.slo)
@@ -167,12 +178,14 @@ class Controller:
                 guard_limits=dict(token=0.01, ttft=0.05, ret=0.02),
                 trigger=self.reason,
                 current=self.current,
-                actions=ACTIONS,
+                actions=self.actions,
                 startup=self.io.server.limits,
-                metric_names=sorted(METRICS),
+                metric_names=sorted(self.metrics),
                 directions=sorted(DIRECTIONS),
                 reflection=reflection,
-                history=self.history.nearest(base["phi"], self.slo, self.k),
+                history=self.history.nearest(base["phi"], self.slo, self.k)
+                if self.k
+                else [],
                 rejection_feedback=list(errors),
             )
             if self.anchor is not None:
@@ -182,6 +195,15 @@ class Controller:
                     norm=hypot(*v),
                     dominant=max(range(6), key=lambda i: abs(v[i])),
                 )
+            excluded = self.history.blocked + [r["tried_cfg"] for r in reflection]
+            if not self.whitebox:
+                context["E"] = {k: v for k, v in base["e"].items() if k in OUTCOMES}
+                for field in ("reflection", "history"):
+                    context[field] = [visible_history(r) for r in context[field]]
+            if self.agent.mode == "bandit":
+                context = {k: context[k] for k in ("W_6d", "current", "startup")}
+            if self.agent.mode in ("heuristic", "bandit"):
+                context["excluded"] = excluded
             proposal = None
             try:
                 proposal = self.agent.propose_online(
@@ -189,7 +211,12 @@ class Controller:
                 )
                 self.io.wait(self.io.now())
                 c = validate(
-                    proposal, self.io.server.limits, self.history.blocked, self.current
+                    proposal,
+                    self.io.server.limits,
+                    self.history.blocked,
+                    self.current,
+                    self.actions,
+                    self.metrics,
                 )
                 append(
                     self.root / "agent.jsonl",
@@ -204,6 +231,10 @@ class Controller:
                         t=self.io.now(), input=context, output=proposal, error=str(exc)
                     ),
                 )
+                # Transport retries belong to the client. Only a malformed
+                # proposal benefits from another round with rejection feedback.
+                if isinstance(exc, OSError):
+                    return None, None
         return None, None
 
     def evaluate(self, old_parts, new_parts, old, c):
@@ -212,7 +243,7 @@ class Controller:
         if not o or not n:
             self.log("insufficient_evidence", reason="empty or undersized trial window")
             return "inconclusive", o, n
-        if not comparable(o, n):
+        if self.switchback and not comparable(o, n):
             self.log("switchback")
             old_parts = self.block(old, None, "Old-switchback")
             o = self.view(old_parts, "fresh_old")
@@ -320,6 +351,8 @@ class Controller:
         if not base:
             return
         self.log("episode", reason=why, baseline=old)
+        if self.agent.mode == "bandit":
+            self.agent.observe(old, base["phi"], scalar_reward(base["score"]))
         feedback = []
         banked = None
         status = "inconclusive"
@@ -367,6 +400,12 @@ class Controller:
                 effect_matches=matches,
                 prediction_all_matched=verified,
             )
+            if self.agent.mode == "bandit":
+                reward = -1.0 if decision in ("tier0", "watchdog_reject") else None
+                if reward is None and n and decision != "inconclusive":
+                    reward = scalar_reward(n["score"])
+                self.agent.observe(c, (n or base)["phi"], reward)
+                row["reward"] = reward
             self.history.record(row)
             feedback.append(row)
             self.log("trial_result", attempt=attempt, decision=decision)

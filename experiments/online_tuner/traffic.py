@@ -32,7 +32,9 @@ class Horizon(Exception):
 
 
 class Traffic:
-    def __init__(self, server, root, slo, seconds):
+    def __init__(
+        self, server, root, slo, seconds, *, request_timeout=180, max_workers=256
+    ):
         self.server = server
         self.root = root
         self.obs = Observation(slo_ms=slo)
@@ -40,6 +42,8 @@ class Traffic:
         self.fault = threading.Event()
         self.reason = ""
         self.seconds = seconds
+        self.request_timeout = request_timeout
+        self.max_workers = max_workers
         self.epoch = 0
         self.success = 0
         self.failed = 0
@@ -69,7 +73,9 @@ class Traffic:
                     max_new_tokens=row["max_new_tokens"], temperature=0, ignore_eos=True
                 ),
             )
-            with self.server.http("/generate", body, timeout=180) as res:
+            with self.server.http(
+                "/generate", body, timeout=self.request_timeout
+            ) as res:
                 for line in res:
                     if not line.startswith(b"data:"):
                         continue
@@ -115,7 +121,10 @@ class Traffic:
                 self.fail(exc)
 
     def stream(self, trace):
-        with ThreadPoolExecutor(max_workers=256) as pool, trace.open() as stream:
+        with (
+            ThreadPoolExecutor(max_workers=self.max_workers) as pool,
+            trace.open() as stream,
+        ):
             for line in stream:
                 row = json.loads(line)
                 if self.stop.wait(max(0, row["timestamp"] / 1000 - self.now())):

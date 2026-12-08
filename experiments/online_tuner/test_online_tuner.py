@@ -8,7 +8,17 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from .agent import Agent, DEFAULT, History, effects, validate
-from .controller import Controller, Watchdog, comparable, disaster, recovered
+from .baselines import (
+    ARMS,
+    Bandit,
+    Heuristic,
+    OUTCOMES,
+    POLICY_ACTIONS,
+    oracle_schedule,
+    proposal,
+    scalar_reward,
+)
+from .controller import Controller, Watchdog, disaster, recovered
 from .deb import ACCEPT, Score, bounded, decide
 from .observation import Observation, PrefixHistory, cosine, pooled, shift
 from .traffic import EngineError
@@ -231,11 +241,14 @@ class ControllerTests(unittest.TestCase):
         response.json.return_value = {
             "choices": [{"message": {"content": json.dumps(expected)}}]
         }
-        with patch.dict(
-            os.environ,
-            OPENAI_API_KEY="dummy",
-            OPENAI_BASE_URL="http://example.invalid/v1",
-        ), patch("requests.post", return_value=response) as transport:
+        with (
+            patch.dict(
+                os.environ,
+                OPENAI_API_KEY="dummy",
+                OPENAI_BASE_URL="http://example.invalid/v1",
+            ),
+            patch("requests.post", return_value=response) as transport,
+        ):
             result = Agent("gpt", "test-model").propose({"current": DEFAULT})
         self.assertEqual(result, expected)
         self.assertEqual(
@@ -246,6 +259,72 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(kwargs["json"]["model"], "test-model")
         self.assertEqual(kwargs["json"]["response_format"], {"type": "json_object"})
         response.raise_for_status.assert_called_once_with()
+
+    def test_transient_transport_backoff_and_four_call_limit(self):
+        import requests
+
+        errors = []
+        for status in (403, 429, 503):
+            response = requests.Response()
+            response.status_code = status
+            errors.append(requests.HTTPError(response=response))
+        agent = Agent("gpt")
+        for final in ({"ok": True}, requests.Timeout()):
+            with self.subTest(final=type(final).__name__):
+                simulated = [0.0]
+
+                def advance(seconds):
+                    self.assertLessEqual(seconds, 0.1)
+                    simulated[0] += seconds
+
+                called = []
+                outcomes = iter([*errors, final])
+
+                def attempt(*args):
+                    called.append(simulated[0])
+                    value = next(outcomes)
+                    if isinstance(value, Exception):
+                        raise value
+                    return value
+
+                watchdog = Mock()
+                with (
+                    patch.object(agent, "_online_attempt", side_effect=attempt),
+                    patch(
+                        "experiments.online_tuner.agent.time.monotonic",
+                        side_effect=lambda: simulated[0],
+                    ),
+                    patch(
+                        "experiments.online_tuner.agent.time.sleep", side_effect=advance
+                    ),
+                ):
+                    if isinstance(final, Exception):
+                        with self.assertRaises(requests.Timeout):
+                            agent.propose_online({}, watchdog)
+                    else:
+                        self.assertEqual(agent.propose_online({}, watchdog), final)
+                self.assertEqual(called, [0.0, 2.0, 7.0, 17.0])
+                self.assertGreaterEqual(watchdog.call_count, 170)
+
+    def test_backoff_stops_on_watchdog_or_permanent_http_error(self):
+        import requests
+
+        agent = Agent("gpt")
+        with patch.object(
+            agent, "_online_attempt", side_effect=requests.ConnectionError()
+        ) as attempt:
+            with self.assertRaises(EngineError):
+                agent.propose_online({}, Mock(side_effect=EngineError("engine exited")))
+            attempt.assert_called_once()
+        response = requests.Response()
+        response.status_code = 401
+        with patch.object(
+            agent, "_online_attempt", side_effect=requests.HTTPError(response=response)
+        ) as attempt:
+            self.ctl.agent = agent
+            self.ctl.reason = "test"
+            self.assertEqual(self.ctl.propose(view(), []), (None, None))
+            attempt.assert_called_once()
 
     def test_history_slo_filter_nearest_and_blacklist(self):
         for x, slo in [(1, 120), (0.3, 120), (0, 60)]:
@@ -575,6 +654,169 @@ class ControllerTests(unittest.TestCase):
         self.io.server.restart.assert_called_once_with(DEFAULT)
         self.assertEqual(self.ctl.steady.call_args_list[-1].args, (240.0,))
         self.assertEqual(self.ctl.history.blocked, [tried])
+
+    def test_policy_only_constrains_proposal_and_validator(self):
+        ctl = Controller(self.io, self.ctl.agent, DEFAULT, self.root, policy_only=True)
+        ctl.reason = "guard:token"
+        good = DEFAULT | {"schedule_policy": "spf"}
+        with patch.object(
+            ctl.agent,
+            "propose_online",
+            side_effect=[
+                proposal(good | {"chunked_prefill_size": 512}, "bad"),
+                proposal(good, "ok"),
+            ],
+        ) as mocked:
+            self.assertEqual(ctl.propose(view(), [])[1], good)
+        sent = mocked.call_args.args[0]
+        self.assertEqual(sent["actions"], POLICY_ACTIONS)
+        self.assertIn("unsupported", sent["rejection_feedback"][0])
+
+    def test_hidden_telemetry_redacted_from_history_and_reflection(self):
+        ctl = Controller(self.io, self.ctl.agent, DEFAULT, self.root, whitebox=False)
+        ctl.reason = "guard:token"
+        row = dict(
+            slo_profile=120,
+            W_6d=[0] * 6,
+            tried_cfg=DEFAULT,
+            bottleneck_diagnosis="hidden",
+            L_out_diag={"mean_output": 21},
+            after_metrics={"waiting": 1, "j2": 1},
+            observed_effects={"cache_hit_rate": 0.1},
+        )
+        ctl.history.record(row)
+        with patch.object(
+            ctl.agent,
+            "propose_online",
+            return_value=proposal(DEFAULT | {"schedule_policy": "spf"}, "trial"),
+        ) as m:
+            ctl.propose(view(), [row])
+        ctx = m.call_args.args[0]
+        self.assertTrue(set(ctx["E"]) <= OUTCOMES)
+        for key in ("history", "reflection"):
+            self.assertEqual(ctx[key][0]["after_metrics"], {"j2": 1})
+            self.assertNotIn("hidden", json.dumps(ctx[key]))
+            self.assertNotIn("L_out_diag", ctx[key][0])
+        self.assertTrue(set(ctx["metric_names"]) <= OUTCOMES)
+
+    def test_no_history_preserves_episode_reflection(self):
+        self.ctl.k = 0
+        self.ctl.reason = "arrival_drift"
+        row = dict(slo_profile=120, W_6d=[0] * 6, tried_cfg=DEFAULT)
+        self.ctl.history.record(row)
+        with patch.object(
+            self.ctl.agent,
+            "propose_online",
+            return_value=proposal(DEFAULT | {"schedule_policy": "spf"}, "trial"),
+        ) as m:
+            self.ctl.propose(view(), [row])
+        ctx = m.call_args.args[0]
+        self.assertEqual(ctx["history"], [])
+        self.assertEqual(ctx["reflection"], [row])
+
+    def test_no_watchdog_keeps_engine_checks(self):
+        self.ctl.watchdog = False
+        self.ctl.view = Mock()
+        self.ctl.block(DEFAULT, view(), "New1")
+        self.ctl.view.assert_not_called()
+        self.assertEqual(self.io.wait.call_count, 8)
+        self.io.wait.side_effect = EngineError("engine down")
+        with self.assertRaises(EngineError):
+            self.ctl.block(DEFAULT, view(), "New1")
+
+    def test_no_switchback_scores_original_parts_on_drift(self):
+        self.ctl.switchback = False
+        self.ctl.block = Mock()
+        self.ctl.view = lambda parts, *_: (
+            view(score(j=0.5), coord=1) if parts[0][0] else view()
+        )
+        decision, _, _ = self.ctl.evaluate(
+            ((0, 105),), ((120, 225),), DEFAULT, DEFAULT | {"schedule_policy": "spf"}
+        )
+        self.assertEqual(decision, "gain")
+        self.ctl.block.assert_not_called()
+
+    def test_http_call_accounting_includes_failures(self):
+        import requests
+
+        calls = []
+        agent = Agent("gpt", on_call=calls.append)
+        response = Mock(status_code=200)
+        response.json.return_value = {
+            "choices": [{"message": {"content": "{}"}}],
+            "usage": {"prompt_tokens": 97, "completion_tokens": 18},
+        }
+        with patch("requests.post", side_effect=[requests.Timeout(), response]):
+            with self.assertRaises(requests.Timeout):
+                agent.propose({})
+            agent.propose({})
+        self.assertIsNone(calls[0]["prompt_tokens"])
+        self.assertEqual(calls[1]["completion_tokens"], 18)
+        self.assertEqual(calls[1]["prompt_tokens"], 97)
+        self.assertTrue(all(r["latency_ms"] >= 0 for r in calls))
+
+
+class BaselineTests(unittest.TestCase):
+    def test_heuristic_rules_and_dedup(self):
+        agent = Heuristic()
+        e = dict(
+            counts=score(token=500).counts,
+            running=32,
+            j2=0.7,
+            cache_capture_gap=0,
+            eviction_count=0,
+            waiting_first=0,
+            waiting_last=9,
+        )
+        ctx = dict(
+            current=DEFAULT, W_6d=[0, 0, 0, 0.55, 0, 0], E=e, excluded=[], startup={}
+        )
+        pick = lambda: agent.propose_online(ctx, None)["candidate_config"]
+        first = pick()
+        self.assertEqual(first["chunked_prefill_size"], 2048)
+        ctx["excluded"] = [first]
+        self.assertNotEqual(pick(), first)
+        ctx.update(current=DEFAULT | {"chunked_prefill_size": 1024}, excluded=[])
+        self.assertFalse(pick()["enable_mixed_chunk"])
+        e["counts"] = score(ttft=900).counts
+        self.assertEqual(pick()["schedule_policy"], "hrrn")
+        ctx["current"] = ctx["current"] | {"schedule_policy": "hrrn"}
+        self.assertEqual(pick()["schedule_policy"], "fcfs")
+        ctx["current"] = DEFAULT
+        e.update(counts=score().counts, cache_capture_gap=0.2, eviction_count=8)
+        self.assertEqual(
+            (pick()["radix_eviction_policy"], pick()["max_running_requests"]),
+            ("lfu", 32),
+        )
+        e.update(counts=score(ret=800).counts, cache_capture_gap=0)
+        self.assertEqual(pick()["max_running_requests"], 64)
+
+    def test_ucb_uses_scalar_rewards_and_exclusions(self):
+        agent = Bandit()
+        self.assertEqual(len({tuple(sorted(c.items())) for c in ARMS.values()}), 16)
+        ctx = dict(current=DEFAULT, W_6d=[0] * 6, excluded=[], startup={})
+        pick = lambda: agent.propose_online(ctx, None)["candidate_config"]
+        first = pick()
+        agent.observe(first, ctx["W_6d"], scalar_reward(score(token=500)))
+        self.assertNotEqual(pick(), first)
+        second = pick()
+        agent.observe(second, ctx["W_6d"], scalar_reward(score(j=0.1)))
+        self.assertEqual(pick(), second)
+        ctx["excluded"] = [first, second]
+        self.assertNotIn(pick(), ctx["excluded"])
+
+    def test_oracle_boundaries(self):
+        names = ("A", "B", "C_pressure", "D_stable", "A2")
+        stages = [
+            dict(name=k, seconds=(i * 720, (i + 1) * 720)) for i, k in enumerate(names)
+        ]
+        plan = oracle_schedule(stages, "spf16")
+        self.assertEqual([t for t, c in plan], [0, 720, 1440, 2160, 2880])
+        self.assertEqual(
+            [c["schedule_policy"] for t, c in plan],
+            ["hrrn", "spf", "fcfs", "fcfs", "hrrn"],
+        )
+        self.assertEqual(plan[3][1]["max_running_requests"], 64)
 
 
 if __name__ == "__main__":
