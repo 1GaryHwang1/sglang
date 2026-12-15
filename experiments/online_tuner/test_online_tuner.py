@@ -3,9 +3,10 @@ import math
 import random
 import tempfile
 import unittest
+from array import array
 from collections import Counter
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from .agent import Agent, DEFAULT, History, effects, validate
 from .baselines import (
@@ -18,9 +19,17 @@ from .baselines import (
     proposal,
     scalar_reward,
 )
-from .controller import Controller, Watchdog, disaster, recovered
-from .deb import ACCEPT, Score, bounded, decide
-from .observation import Observation, PrefixHistory, cosine, pooled, shift
+from .controller import (
+    Controller,
+    Watchdog,
+    comparable,
+    disaster,
+    diverging,
+    queue_slope,
+    settled,
+)
+from .deb import Score, decide
+from .observation import TRIGGER, Observation, PrefixHistory, cosine, shift
 from .traffic import EngineError
 
 
@@ -33,6 +42,10 @@ def view(s=None, coord=0, waiting=0):
     e = dict(
         j2=s.j,
         itl_p99=90.0,
+        ttft_p50=1.0,
+        ttft_p95=2.0,
+        ttft_p99=3.0,
+        ttft_max=4.0,
         mean_output=96.0,
         cv_output=0.2,
         completed_cohort=100,
@@ -44,7 +57,14 @@ def view(s=None, coord=0, waiting=0):
         eviction_count=1,
         cache_hit_rate=0.4,
     )
-    return dict(phi=(coord, 0, 0, 0, 0, 0), score=s, e=e, pending=[], frozen=[])
+    return dict(
+        parts=((0, 105),),
+        phi=(coord, 0, 0, 0, 0, 0),
+        score=s,
+        e=e,
+        pending=[],
+        frozen=[],
+    )
 
 
 class ObservationTests(unittest.TestCase):
@@ -60,12 +80,32 @@ class ObservationTests(unittest.TestCase):
             )
             self.assertEqual(
                 p.arrive(t, ids),
-                (
-                    sum(ids[:i] in paths for i in range(1, len(ids) + 1)),
-                    sum(v >= 2 for v in paths.values()) / 16,
-                ),
+                array(
+                    "I", ids[: sum(ids[:i] in paths for i in range(1, len(ids) + 1))]
+                ).tobytes(),
             )
             history.append((t, ids))
+
+    def test_cold_window_drops_hot_history_immediately(self):
+        obs = Observation(capacity=8)
+        for rid, t, ids in [("a", 0, [1, 2]), ("b", 10, [1, 2]), ("c", 120, [3])]:
+            obs.arrive(rid, t, ids)
+        self.assertEqual(obs.view(((0, 120),), 120)["phi"][5], 0.2)
+        cold = obs.view(((120, 240),), 240)
+        self.assertEqual((cold["unique_hot_tokens"], cold["phi"][5]), (0, 0))
+
+    def test_union_preserves_four_minute_hits_and_shared_branches(self):
+        obs = Observation(capacity=8)
+        for i, ids in enumerate(([1, 2, 3], [1, 2, 4], [9, 2])):
+            obs.arrive(str(i), i, ids)
+        for i, ids in enumerate(([1, 2, 3, 5], [1, 2], [1, 2, 4], [9, 2], [1, 2, 4])):
+            obs.arrive(str(i + 3), 240 + i, ids)
+        v = obs.view(((240, 360),), 360)
+        self.assertEqual(v["unique_hot_tokens"], 6)
+        self.assertAlmostEqual(v["phi"][5], 6 / 14)
+        obs.arrive("expired", 700, [1, 2, 4])
+        self.assertEqual(obs.view(((240, 360),), 800)["unique_hot_tokens"], 6)
+        self.assertEqual(obs.view(((700, 701),), 701)["unique_hot_tokens"], 0)
 
     def test_pooled_intervals_keep_their_own_iats_and_censored_cohort(self):
         store = Observation(capacity=16)
@@ -78,7 +118,7 @@ class ObservationTests(unittest.TestCase):
         r.times = [40]
         r.end = 40
         r.out = 1
-        parts = pooled(((0, 5),), ((20, 25),))
+        parts = ((0, 5), (20, 25))
         v = store.view(parts, 25)
         self.assertEqual(v["score"].counts["ttft"][1], 6)
         self.assertEqual(v["score"].pending, 1)
@@ -92,6 +132,20 @@ class ObservationTests(unittest.TestCase):
         self.assertEqual(later["e"]["completed_cohort"], 6)
         self.assertGreater(later["score"].j, v["score"].j)
         self.assertAlmostEqual(cosine(shift(v["phi"], later["phi"]), (1,) * 6), 0)
+
+
+class ObservationTailMetricTests(unittest.TestCase):
+    def test_ttft_p99_and_max_follow_arrival_cohort(self):
+        obs = Observation(slo_ms=120)
+        for i in range(100):
+            r = obs.arrive(str(i), float(i), [100 + i])
+            r.times = [float(i) + (100.0 if i == 99 else 1.0)]
+        result = obs.view(((0, 100),), 250)
+        self.assertAlmostEqual(result["e"]["ttft_p99"], 1.99)
+        self.assertEqual(result["e"]["ttft_max"], 100.0)
+        censored = obs.view(((0, 100),), 101)
+        self.assertAlmostEqual(censored["e"]["ttft_p99"], 1.01)
+        self.assertEqual(censored["e"]["ttft_max"], 2.0)
 
 
 class DebTests(unittest.TestCase):
@@ -114,44 +168,12 @@ class DebTests(unittest.TestCase):
             decide(score(ttft=10000, j=50), score(ttft=10000, j=120)), "still_breached"
         )
 
-    def test_tail_can_flip_guard_or_severity_not_just_j(self):
-        self.assertEqual(
-            bounded(score(token=500), score(j=10, pending=1, undecided=0)), "repair"
-        )
-        self.assertEqual(
-            bounded(score(), score(j=0.8, pending=1, undecided=1)), "inconclusive"
-        )
-        self.assertEqual(bounded(score(), score(j=1.1, pending=1, undecided=1)), "keep")
-        self.assertEqual(
-            bounded(score(token=500), score(ttft=520, pending=350, undecided=350)),
-            "inconclusive",
-        )
-        old = score(ttft=10000, j=50)
-        self.assertEqual(
-            bounded(old, score(ttft=10000, j=20, pending=1)), "inconclusive"
-        )
-        self.assertEqual(bounded(old, score(ttft=10000, j=20)), "severity_gain")
-
-    def test_bounds_never_guess_when_finite_completions_disagree(self):
-        for old in (
-            score(),
-            score(ttft=750, j=15),
-            score(token=400, pending=50, undecided=50),
-        ):
-            for new in (
-                score(ttft=520, pending=200, undecided=200),
-                score(j=0.7, pending=1, undecided=1),
-            ):
-                verdict = bounded(old, new)
-                options = set()
-                for k in (0, new.undecided // 2, new.undecided):
-                    for j in (new.j, 3, 1000):
-                        copy = Score(
-                            new.counts | {"ttft": (new.counts["ttft"][0] + k, 10000)}, j
-                        )
-                        options.add(decide(old, copy) in ACCEPT)
-                if len(options) > 1:
-                    self.assertEqual(verdict, "inconclusive")
+    def test_empty_exposure_is_inconclusive(self):
+        for name in ("ret", "ttft", "token"):
+            empty = score()
+            empty.counts[name] = (0, 0)
+            self.assertEqual(decide(empty, score()), "inconclusive")
+            self.assertEqual(decide(score(), empty), "inconclusive")
 
 
 class ControllerTests(unittest.TestCase):
@@ -179,7 +201,7 @@ class ControllerTests(unittest.TestCase):
                 view(score(token=400)) if label == "guard" else view()
             )
         )
-        self.ctl.episode = Mock()
+        self.ctl.episode = Mock(return_value=None)
         self.ctl.run()
         self.assertEqual(
             self.ctl.episode.call_args_list[0].args, (((135, 240),), "guard:token")
@@ -196,8 +218,220 @@ class ControllerTests(unittest.TestCase):
         )
         self.ctl.run()
         self.assertEqual(
-            self.ctl.episode.call_args_list[0].args, (((435, 540),), "arrival_drift")
+            self.ctl.episode.call_args_list[0].args, (((375, 480),), "arrival_drift")
         )
+
+    def test_symmetric_censor_deadline_and_early_stop(self):
+        old, new = ((135, 240),), ((315, 420),)
+        for clears, expected in [(0, [420]), (15, [420, 435]), (None, [420, 435, 450])]:
+            with self.subTest(clears=clears):
+
+                def read(parts, label, asof=None):
+                    if label == "old_tail":
+                        self.assertEqual(asof, 270)
+                        return view(score(ttft=10000, j=50, pending=1))
+                    return view(
+                        score(
+                            ttft=10000,
+                            j=20,
+                            pending=int(clears is None or (asof or 0) < 420 + clears),
+                        )
+                    )
+
+                self.t = 420
+                self.ctl.view = Mock(side_effect=read)
+                verdict, o, n = self.ctl.evaluate(
+                    old, new, DEFAULT, DEFAULT | {"chunked_prefill_size": 512}
+                )
+                self.assertEqual(verdict, "severity_gain")
+                self.assertEqual(
+                    [
+                        c.kwargs["asof"]
+                        for c in self.ctl.view.call_args_list
+                        if c.args[1] == "new_tail"
+                    ],
+                    expected,
+                )
+                self.assertEqual(n["score"].pending, int(clears is None))
+                self.assertEqual(self.t, expected[-1])
+
+    def test_steady_queue_and_linear_candidate_growth(self):
+        base = view(waiting=1)
+        rising = view(waiting=30)
+        rising["e"].update(waiting_first=25, waiting_last=35)
+        self.io.view.side_effect = lambda *_: rising
+        with self.assertRaises(Watchdog) as exc:
+            self.ctl.block(DEFAULT, base, "New1")
+        self.assertEqual(exc.exception.signals, {"waiting"})
+        self.assertEqual(self.t, 270)
+        for mean, first, last in [
+            (10, 5, 15),
+            (30, 28, 33),
+            (220, 220, 220),
+            (200, 210, 190),
+        ]:
+            with self.subTest(mean=mean):
+                v = view(waiting=mean)
+                v["parts"] = ((255, 270),)
+                v["e"].update(waiting_first=first, waiting_last=last)
+                self.assertNotIn("waiting", disaster(base, v, 120))
+
+    def test_inherited_backlog_at_baseline_growth_rate(self):
+        base = view(waiting=129)
+        base["e"].update(waiting_first=87, waiting_last=171)
+        self.assertAlmostEqual(queue_slope(base, 105), 1.2)
+        self.assertTrue(diverging(base))
+
+        def sample(parts, _):
+            start = parts[0][0]
+            idx = round((start - 240) / 15)
+            first = 220 + idx * 24
+            last = first + (12 if idx % 2 == 0 else 16)
+            v = view(waiting=(first + last) / 2)
+            v["e"].update(waiting_first=first, waiting_last=last)
+            return v
+
+        self.io.view.side_effect = sample
+        self.assertEqual(self.ctl.block(DEFAULT, base, "New1"), ((255, 360),))
+        self.assertEqual(self.io.view.call_count, 8)
+
+    def test_accelerating_queue_rolls_back_and_retries(self):
+        base = view(score(token=500), waiting=129)
+        base["e"].update(waiting_first=94, waiting_last=164)
+
+        def sample(parts, _):
+            start, end = parts[0]
+            if end <= 240:
+                return base
+            if start >= 300:
+                return view()
+            first = 220 + (start - 240) * 2
+            # First two 15 s slices grow at 2 req/s. Recovery grows at 1 req/s.
+            v = view(waiting=first + 10)
+            v["e"].update(waiting_first=first, waiting_last=first + 20)
+            return v
+
+        self.io.view.side_effect = sample
+        self.ctl.evaluate = Mock(return_value=("repair", base, view()))
+        self.ctl.episode(((135, 240),), "guard:token")
+        self.assertEqual(
+            [r["verdict"] for r in self.ctl.history.rows], ["watchdog_reject", "repair"]
+        )
+        events = list(History.read(self.root / "events.jsonl"))
+        tier1 = next(e for e in events if e["event"] == "tier1")
+        self.assertEqual((tier1["reason"], tier1["rollback_ack"]), ("waiting", 270))
+        self.assertEqual(
+            [e["ack"] for e in events if e.get("reason") == "New1"], [240, 300]
+        )
+
+    def test_watchdog_rates_use_observed_duration(self):
+        base, current = view(), view()
+        base["parts"] = ((0, 30), (90, 120))
+        current["parts"] = ((160, 190),)
+        base["e"]["retract"] = 12
+        current["e"]["retract"] = 19
+        self.assertIn("retract", disaster(base, current, 120))
+        current["e"]["retract"] = 17
+        self.assertNotIn("retract", disaster(base, current, 120))
+        current.pop("parts")
+        current["e"].update(waiting_first=120, waiting_last=140)
+        self.assertEqual(queue_slope(current, 30), 1)
+
+    def test_breached_old_watchdog_one_settle_then_next_attempt(self):
+        base = view(score(token=500), waiting=15)
+        recovery = view(score(j=6), coord=0.22, waiting=20)
+        self.assertFalse(comparable(base, recovery))
+        self.assertTrue(comparable(base, recovery, TRIGGER))
+        self.assertFalse(settled(base, recovery))
+        self.ctl.block = Mock(side_effect=[Watchdog(view(), {"itl"}), ((285, 390),)])
+        self.ctl.view = Mock(
+            side_effect=lambda parts, label, *args: (
+                recovery if label == "recovery" else base
+            )
+        )
+        self.ctl.evaluate = Mock(return_value=("repair", base, view()))
+        self.ctl.episode(((135, 240),), "guard:token")
+        self.assertEqual(
+            [r["verdict"] for r in self.ctl.history.rows], ["watchdog_reject", "repair"]
+        )
+        self.assertEqual(
+            [c.args[1] for c in self.ctl.view.call_args_list], ["before", "recovery"]
+        )
+        self.assertEqual(self.t, 270)
+
+    def test_slow_loss_recovery_scales_and_breached_baseline(self):
+        for breached, coord, waiting, labels in [
+            (True, 0.22, 120, ["New1", "New1"]),
+            (False, 0.22, 0, ["New1", "New1"]),
+            (False, 0.22, 120, ["New1", "Old-refresh", "New1"]),
+            (True, 1, 120, ["New1"]),
+        ]:
+            with self.subTest(breached=breached, coord=coord, waiting=waiting):
+                ctl = Controller(self.io, Agent("mock"), DEFAULT, self.root)
+                anchor = ctl.anchor = (0,) * 6
+                base = view(score(token=500 if breached else 0))
+                ctl.view = Mock(
+                    side_effect=lambda parts, label, *args: (
+                        view(coord=coord, waiting=waiting)
+                        if label == "retry_recovery"
+                        else base
+                    )
+                )
+                ctl.block = Mock(return_value=((255, 360),))
+                ctl.evaluate = Mock(
+                    side_effect=[
+                        ("still_breached" if breached else "keep", base, base),
+                        ("repair", base, view()),
+                    ]
+                )
+                ctl.episode(((135, 240),), "guard:token")
+                self.assertEqual([c.args[2] for c in ctl.block.call_args_list], labels)
+                if coord == 1:
+                    self.assertEqual(ctl.anchor, anchor)
+                elif len(labels) == 2:
+                    self.assertEqual(
+                        ctl.evaluate.call_args_list[1].args[0], ((135, 240),)
+                    )
+
+    def test_hold_direction_and_cold_mask(self):
+        self.t = 0
+        self.io.seconds = 1000
+        self.ctl.hold_until = 1200
+        self.ctl.hold_baseline = view(score(token=500))
+        self.ctl.episode = Mock(return_value=None)
+
+        def window(parts, label, *args):
+            end = parts[-1][1]
+            v = view(score(token=500))
+            v["phi"] = (0, 0, 0, 0, -1 if end == 600 else 1, 0)
+            return v
+
+        self.ctl.view = window
+        self.ctl.steady(0)
+        # First unmasked window ends at 480, then two changes of direction.
+        self.assertEqual(
+            [c.args for c in self.ctl.episode.call_args_list],
+            [(((735, 840),), "guard:token")],
+        )
+
+    def test_cold_drift_initializes_missing_anchor_and_masks_agent_input(self):
+        c = DEFAULT | {"schedule_policy": "spf"}
+        base = view()
+        new = view(coord=0.25)
+        new["parts"] = ((140, 245),)
+        new["phi"] = (*new["phi"][:4], 0.8, 0.5)
+        self.ctl.anchor = None
+        self.ctl.trial = Mock(return_value=("inconclusive_drift", base, new))
+        self.ctl.episode(((0, 105),), "guard:token")
+        self.assertEqual(self.ctl.anchor, new["phi"])
+        self.assertEqual(self.ctl.prev_shift, (0,) * 6)
+        self.ctl.anchor = (0,) * 6
+        with patch.object(
+            self.ctl.agent, "propose_online", return_value=proposal(c, "test")
+        ) as draft:
+            self.ctl.propose(new, [])
+        self.assertEqual(draft.call_args.args[0]["anchor_shift"]["vector"][-2:], (0, 0))
+        self.assertNotEqual(self.ctl.anchor_shift(new["phi"], 300)[-2:], (0, 0))
 
     def test_persistent_watchdog_requires_same_condition_in_both_windows(self):
         baseline = view()
@@ -220,7 +454,9 @@ class ControllerTests(unittest.TestCase):
 
         self.ctl.block = block
         self.ctl.view = Mock(
-            side_effect=lambda parts, label, *args: b if label == "before" else view()
+            side_effect=lambda parts, label, *args: (
+                b if label == "retry_recovery" else view()
+            )
         )
         self.ctl.evaluate = Mock(
             side_effect=[("keep", b, view()), ("gain", view(), view())]
@@ -257,8 +493,39 @@ class ControllerTests(unittest.TestCase):
         kwargs = transport.call_args.kwargs
         self.assertEqual(kwargs["headers"]["Authorization"], "Bearer dummy")
         self.assertEqual(kwargs["json"]["model"], "test-model")
+        self.assertEqual(kwargs["json"]["temperature"], 0)
         self.assertEqual(kwargs["json"]["response_format"], {"type": "json_object"})
         response.raise_for_status.assert_called_once_with()
+
+    def test_temperature_fallback_persists_and_logs_both_http_attempts(self):
+        import requests
+
+        rejected = requests.Response()
+        rejected.status_code = 400
+        rejected._content = b'{"error":{"param":"temperature","message":"Only the default value is supported"}}'
+        success = Mock(status_code=200)
+        success.json.return_value = {"choices": [{"message": {"content": "{}"}}]}
+        calls = []
+        agent = Agent("gpt", temperature=0.25, on_call=calls.append)
+        with patch(
+            "requests.post", side_effect=[rejected, success, success]
+        ) as transport:
+            agent.propose_online({}, lambda: None)
+            agent.propose_online({}, lambda: None)
+        self.assertEqual(
+            [
+                c.kwargs["json"].get("temperature", "absent")
+                for c in transport.call_args_list
+            ],
+            [0.25, "absent", "absent"],
+        )
+        self.assertEqual([r["status"] for r in calls], [400, 200, 200])
+        self.assertEqual(calls[0]["fallback"], "retry_without_temperature")
+        rejected._content = b'{"error":{"message":"invalid model"}}'
+        with patch("requests.post", return_value=rejected) as transport:
+            with self.assertRaises(requests.HTTPError):
+                Agent("gpt").propose({})
+            transport.assert_called_once()
 
     def test_transient_transport_backoff_and_four_call_limit(self):
         import requests
@@ -374,7 +641,7 @@ class ControllerTests(unittest.TestCase):
         bad = view(waiting=30)
         bad["e"].update(waiting_first=2, waiting_last=50)
         self.assertIn("waiting", disaster(view(), bad, 120))
-        self.assertFalse(recovered(view(), bad))
+        self.assertFalse(settled(view(), bad))
         persistent_itl = view()
         persistent_itl["e"]["itl_p99"] = 350
         for recovery, expected in [
@@ -400,28 +667,114 @@ class ControllerTests(unittest.TestCase):
             self.ctl.episode(((135, 240),), "guard")
             self.assertEqual(self.ctl.history.rows[-1]["verdict"], expected)
 
-    def test_switchback_pools_raw_wings_and_holds_anchor_on_drift(self):
-        first = ((100, 205),)
-        old = ((0, 95),)
-        middle = ((220, 325),)
-        last = ((340, 445),)
-        self.ctl.block = Mock(side_effect=[middle, last])
-
-        def read(parts, label, asof=None):
-            return (
-                view(score(j=0.6), 0.1)
-                if len(parts) == 2
-                else view(coord={old: 0, first: 0.3, middle: 0.1}[parts])
-            )
-
-        self.ctl.view = read
-        self.assertEqual(
-            self.ctl.evaluate(
-                old, first, DEFAULT, DEFAULT | {"chunked_prefill_size": 1024}
-            )[0],
-            "gain",
+    def test_slow_drift_keeps_new_and_returns_window_to_steady(self):
+        old_parts = ((0, 105),)
+        new_parts = ((120, 225),)
+        self.ctl.anchor = (0,) * 6
+        candidate = DEFAULT | {"schedule_policy": "spf"}
+        old = view(coord=0.0)
+        new = view(score(token=500), coord=0.3)
+        new["parts"] = new_parts
+        self.ctl.view = Mock(side_effect=[new, old])
+        decision, before, after = self.ctl.evaluate(
+            old_parts, new_parts, DEFAULT, candidate
         )
-        self.assertEqual(self.ctl.block.call_count, 2)
+        self.assertEqual(decision, "inconclusive_drift")
+        self.assertIs(before, old)
+        self.assertIs(after, new)
+        self.assertEqual(
+            self.ctl.view.call_args_list,
+            [call(new_parts, "trial"), call(old_parts, "baseline")],
+        )
+        self.assertEqual(self.io.server.switch.call_count, 0)
+
+        draft = dict(
+            predicted_effects={"j2": "down"},
+            bottleneck_diagnosis="drifting arrival distribution",
+            rationale="candidate is safe",
+        )
+        self.ctl.propose = Mock(return_value=(draft, candidate))
+
+        def drift_trial(*args):
+            self.ctl.current = candidate
+            return "inconclusive_drift", old, new
+
+        self.ctl.trial = Mock(side_effect=drift_trial)
+        self.ctl.view = Mock(return_value=old)
+        self.ctl.anchor = (0,) * 6
+        self.ctl.episode(((135, 240),), "arrival_drift")
+        row = self.ctl.history.rows[-1]
+        self.assertEqual(row["verdict"], "inconclusive_drift")
+        self.assertIsNone(row["accepted"])
+        self.assertEqual(row["W_6d"], new["phi"])
+        self.assertEqual(self.ctl.current, candidate)
+        self.assertEqual(self.ctl.last_safe, candidate)
+        self.assertEqual(self.ctl.anchor, (0,) * 6)
+        self.assertEqual(self.ctl.prev_flags, {"token"})
+        self.assertEqual(
+            self.ctl.prev_shift, shift((0,) * 6, new["phi"], self.ctl.theta)
+        )
+        self.assertEqual(self.ctl.cool_until, 0)
+        events = [
+            json.loads(line)
+            for line in (self.root / "events.jsonl").read_text().splitlines()
+        ]
+        self.assertEqual(events[-1]["event"], "inconclusive_drift")
+        self.assertEqual(events[-1]["prev_flags"], ["token"])
+
+    def test_no_drift_gate_uses_deb_without_requiring_comparable_load(self):
+        self.ctl.drift_gate = False
+        self.ctl.view = Mock(
+            side_effect=[
+                view(score(j=0.6), coord=2.0),
+                view(score(j=1.0), coord=-2.0),
+                view(score(j=1.0), coord=2.0),
+                view(score(j=0.6), coord=2.0),
+            ]
+        )
+        decision, _, _ = self.ctl.evaluate(
+            ((0, 105),),
+            ((120, 225),),
+            DEFAULT,
+            DEFAULT | {"schedule_policy": "spf"},
+        )
+        self.assertEqual(decision, "gain")
+        self.assertEqual(self.ctl.view.call_count, 4)
+
+    def test_entry_window_defaults_to_120_seconds_and_drift_hands_off_state(self):
+        self.assertEqual(self.ctl.entry, 120)
+        # Trigger at 240, run a real 120s canary on New, then confirm on 360–480.
+        for trial_score, coordinate, expected in [
+            (score(token=500), 0.3, "guard:token"),
+            (score(), 1.0, "arrival_drift"),
+            (score(), 0.2, None),
+        ]:
+            with self.subTest(expected=expected):
+                self.t = 0
+                self.io.seconds = 610
+                anchor = (0,) * 6
+                ctl = Controller(self.io, Agent("mock"), DEFAULT, self.root)
+                ctl.anchor = anchor
+                new = DEFAULT | {"schedule_policy": "spf"}
+                issued = []
+
+                def window(parts, label, *args):
+                    if parts[-1][1] <= 240:
+                        return view(score(token=500))
+                    return view(trial_score, coord=coordinate)
+
+                def propose(base, feedback):
+                    issued.append((self.t, ctl.reason, ctl.current))
+                    if len(issued) > 1:
+                        return None, None
+                    return proposal(new, "trial"), new
+
+                ctl.propose = propose
+                self.io.view.side_effect = lambda parts, asof=None: window(parts, "")
+                ctl.steady(0)
+                self.assertEqual(issued[0], (240, "guard:token", DEFAULT))
+                self.assertEqual(issued[1:], [(480, expected, new)] if expected else [])
+                self.assertEqual(ctl.anchor, anchor)
 
     def test_cache_eviction_activation_and_tier0_restart(self):
         v = view()
@@ -502,8 +855,8 @@ class ControllerTests(unittest.TestCase):
         base = view(score(token=1000))
         improved = view(score(token=400), coord=0.03)
         improved["e"].update(itl_p99=151.0, kv_usage=0.45)
-        # A switchback can have two scoring wings belonging to the candidate.
-        wings = ((255, 360), (495, 600))
+        # The scored candidate window remains the next attempt's baseline.
+        wings = ((255, 360),)
         improved["parts"] = wings
         fixed = view(score())
         self.ctl.evaluate = Mock(
@@ -528,6 +881,10 @@ class ControllerTests(unittest.TestCase):
             dict(
                 itl_p99=151.0,
                 j2=1.0,
+                ttft_p50=1.0,
+                ttft_p95=2.0,
+                ttft_p99=3.0,
+                ttft_max=4.0,
                 cache_hit_rate=0.4,
                 retract=0,
                 waiting=0,
@@ -610,7 +967,7 @@ class ControllerTests(unittest.TestCase):
         self.io.seconds = 500
         self.ctl.hold_until = 900
         self.ctl.hold_baseline = view(score(token=500))
-        self.ctl.episode = Mock()
+        self.ctl.episode = Mock(return_value=None)
         self.ctl.view = Mock(
             side_effect=lambda parts, *_: view(
                 score(token=500, j=2 if parts[-1][1] >= 240 else 1)
@@ -626,7 +983,7 @@ class ControllerTests(unittest.TestCase):
         self.io.seconds = 960
         self.ctl.hold_until = 900
         self.ctl.hold_baseline = view(score(token=500))
-        self.ctl.episode = Mock()
+        self.ctl.episode = Mock(return_value=None)
 
         # Guard breach throughout. An isolated excursion and a missing window
         # must not prime the detector for a later excursion.
@@ -681,7 +1038,7 @@ class ControllerTests(unittest.TestCase):
             tried_cfg=DEFAULT,
             bottleneck_diagnosis="hidden",
             L_out_diag={"mean_output": 21},
-            after_metrics={"waiting": 1, "j2": 1},
+            after_metrics={"waiting": 1, "j2": 1, "ttft_p99": 3, "ttft_max": 4},
             observed_effects={"cache_hit_rate": 0.1},
         )
         ctl.history.record(row)
@@ -693,8 +1050,11 @@ class ControllerTests(unittest.TestCase):
             ctl.propose(view(), [row])
         ctx = m.call_args.args[0]
         self.assertTrue(set(ctx["E"]) <= OUTCOMES)
+        self.assertEqual((ctx["E"]["ttft_p99"], ctx["E"]["ttft_max"]), (3, 4))
         for key in ("history", "reflection"):
-            self.assertEqual(ctx[key][0]["after_metrics"], {"j2": 1})
+            self.assertEqual(
+                ctx[key][0]["after_metrics"], {"j2": 1, "ttft_p99": 3, "ttft_max": 4}
+            )
             self.assertNotIn("hidden", json.dumps(ctx[key]))
             self.assertNotIn("L_out_diag", ctx[key][0])
         self.assertTrue(set(ctx["metric_names"]) <= OUTCOMES)
@@ -724,10 +1084,10 @@ class ControllerTests(unittest.TestCase):
         with self.assertRaises(EngineError):
             self.ctl.block(DEFAULT, view(), "New1")
 
-    def test_no_switchback_scores_original_parts_on_drift(self):
-        self.ctl.switchback = False
+    def test_no_drift_gate_scores_original_parts_on_drift(self):
+        self.ctl.drift_gate = False
         self.ctl.block = Mock()
-        self.ctl.view = lambda parts, *_: (
+        self.ctl.view = lambda parts, *_, **kwargs: (
             view(score(j=0.5), coord=1) if parts[0][0] else view()
         )
         decision, _, _ = self.ctl.evaluate(
@@ -754,6 +1114,26 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(calls[1]["completion_tokens"], 18)
         self.assertEqual(calls[1]["prompt_tokens"], 97)
         self.assertTrue(all(r["latency_ms"] >= 0 for r in calls))
+
+
+class RunIntegrityTests(unittest.TestCase):
+    def test_disk_reserve_and_incomplete_marker(self):
+        from .eval_suite import complete, require_space
+
+        with patch("shutil.disk_usage") as usage:
+            usage.return_value.free = 2 * 1024**3
+            self.assertEqual(require_space(), 2 * 1024**3)
+            usage.return_value.free -= 1
+            with self.assertRaises(OSError):
+                require_space()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            spec = {"method": "ours"}
+            (path / "complete.json").write_text(
+                json.dumps({"spec": spec, "hashes": {}})
+            )
+            self.assertFalse(complete(path, spec))
+            self.assertFalse(complete(path, {"method": "heuristic"}))
 
 
 class BaselineTests(unittest.TestCase):

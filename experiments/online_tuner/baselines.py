@@ -9,7 +9,18 @@ from .deb import ALPHA, lower
 from .observation import TRIGGER, shift
 
 
-OUTCOMES = {"itl_p99", "j2", "ttft_p50", "ttft_p95", "retract", "counts", "output_tps"}
+OUTCOMES = {
+    "itl_p99",
+    "j2",
+    "ttft_p50",
+    "ttft_p95",
+    "ttft_p99",
+    "ttft_max",
+    "tpot_ms",
+    "retract",
+    "counts",
+    "output_tps",
+}
 POLICY_ACTIONS = {
     k: v if k == "schedule_policy" else [DEFAULT[k]] for k, v in ACTIONS.items()
 }

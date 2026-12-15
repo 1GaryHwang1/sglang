@@ -19,14 +19,14 @@ OPENAI_BASE_URL = https://api.openai.com/v1
 python3 -m experiments.online_tuner.smoke --agent-mode gpt --gpu 0
 ```
 
-默认 ITL SLO 为 120 ms，严格档可用 `--slo-ms 60`。入口侧窗口默认 180 秒，`--entry-window` 支持 180–300 秒，`--theta-trigger` 接受 6 个尺度。默认至少需要 2 条到达才能计算到达间隔，样本不足时入口侧延长至 300 秒。试运行固定 15 秒 burn-in 和 105 秒计分。
+默认 ITL SLO 为 120 ms，严格档可用 `--slo-ms 60`。入口侧窗口默认 120 秒，`--entry-window` 支持 120–300 秒，`--theta-trigger` 接受 6 个尺度。默认至少需要 2 条到达才能计算到达间隔，样本不足时入口侧延长至 300 秒。试运行固定 15 秒 burn-in 和 105 秒计分。
 
 | 模块 | 职责 |
 |---|---|
 | `smoke.py`、`server.py` | 生成带精确 ID 的流量，拉起服务，预热与清缓存，切换 6 个旋钮 |
 | `traffic.py`、`engine_observer.py` | 记录逐 token SSE，抓取 Prometheus 和 load snapshot，采集请求入队、抢占、结束的 RID |
-| `observation.py` | 维护 300 秒滚动前缀树，按外生到达和引擎遥测生成 W、E，按首 token 右截断，合并 ABA 原始样本 |
-| `deb.py` | 三项 Wilson 护栏、Deb 三层验收与冻结请求的尾追边界，A/A 重算共用 |
+| `observation.py` | 维护 300 秒滚动前缀树，按外生到达和引擎遥测生成 W、E，按首 token 右截断，计算 TTFT P99 与最大值 |
+| `deb.py` | 三项 Wilson 护栏与对称 Score₃₀ 的 Deb 三层验收，A/A 重算共用 |
 | `controller.py`、`agent.py` | 双触发、热切、熔断、回退、验收，检验预测方向，检索相同 SLO 的 Top-K 历史 |
 | `report.py` | 核对 trace、SSE 与生命周期的 RID 集合，导出按实际配置标注的窗口 CSV 和实验报告 |
 
@@ -67,23 +67,33 @@ python3 -m experiments.online_tuner.benchmarks generate suite2_bailian \
 
 ## 冻结套件主实验
 
-从仓库根目录运行。每次执行先核对冻结轨迹的 SHA-256，然后在干净的容器内预热、清缓存、设定初始配置，并连续发流。两条队列可在两张空闲 GPU 上同时启动。
+从仓库根目录运行。批次 A 在 Suite 1 上运行完整系统和四项消融，批次 B 在 Suite 2 上运行四种在线方法，批次 C 在 Suite 1 上复验三个在线对照。每批使用双卡，每组读取冻结轨迹、单独预热清缓存、单独记录历史。每次启动需至少 2 GiB 剩余空间。
 
 ```bash
 python3 -m unittest experiments.online_tuner.test_online_tuner
-systemd-run --user --unit=suite1-main-gpu0 --working-directory="$PWD" --property=TasksMax=4096 /usr/bin/python3 -m experiments.online_tuner.run_suite1 --gpu 0
-systemd-run --user --unit=suite1-main-gpu1 --working-directory="$PWD" --property=TasksMax=4096 /usr/bin/python3 -m experiments.online_tuner.run_suite1 --gpu 1
+systemd-run --user --unit=online-tuner-m3-final --working-directory="$PWD" --property=TasksMax=4096 /usr/bin/python3 -u -m experiments.online_tuner.run_final
+journalctl --user -u online-tuner-m3-final
 ```
 
-每组在 `/home/hrx/sglang-trace-results/suite1-main-v1/` 下使用单独目录。重新执行同一命令时，参数匹配且产物摘要全部通过的组会跳过，未完成的目录会保存在 `previous-attempts/`。两个 GPT 方法均使用 `gpt-6.2-sol`；每次传输（含重试）的状态、耗时及提供方返回的 token 用量记录于 `agent.jsonl`。
+相同命令可在服务退出后续跑。程序核对控制器与回放代码、GPU、运行参数、冻结轨迹摘要和完整产物摘要。失败尝试保存在 `previous-attempts/`。每批结束会自动从完整运行更新相应报告；也可以手动重建。
 
 ```bash
-python3 -m experiments.online_tuner.eval_suite --help
-python3 -m experiments.online_tuner.eval_suite --method static_cfg --static-name spf --gpu 1
-python3 -m experiments.online_tuner.eval_suite --method ours --no-history --gpu 0
-python3 -m experiments.online_tuner.eval_report
+python3 -m experiments.online_tuner.final_report --suite suite1_diurnal
+python3 -m experiments.online_tuner.final_report --suite suite2_bailian
 ```
 
-`ours` 支持 `--no-whitebox`、`--no-history`、`--no-watchdog` 与 `--no-switchback`。单次评测可传入 `--root`；回放生产轨迹时使用 `--suite suite2_bailian` 并指定对应结果目录。阶段 Oracle 仅适用于 Suite 1。
+报告位于 `/home/hrx/sglang-trace-results/suite1-v2/SUITE1_V2_REPORT.md` 与 `/home/hrx/sglang-trace-results/suite2-main-v1/SUITE2_MAIN_REPORT.md`。每次 GPT HTTP 调用的状态、耗时和用量记录于对应运行的 `agent.jsonl`。单组复验使用 `python3 -m experiments.online_tuner.eval_suite --help` 查看配置。完整系统的四个消融选项为 `--no-whitebox`、`--no-history`、`--no-watchdog` 与 `--no-drift-gate`。
 
 Bandit 的 16 个臂见 `baselines.ARMS`。只接收在线的六维流量、合法性约束和标量奖励。合规奖励为 `1/(1+J₂)`，违约奖励为 `-1+1/(1+U)`，确认的熔断或 Tier-0 故障记为 −1，证据不足时跳过该候选的更新。各臂使用相同的零均值先验，时间折扣 0.95，流量权重使用六维标准化距离的高斯核，UCB 探索系数 0.5，打平顺序使用固定种子 42。
+
+## 活跃热点工作集与固定候选复验
+
+在仓库根目录运行 `python3 -m experiments.online_tuner.run_v3`。它依次保存单测输出、离线重扫两条冻结轨迹、完成四组 60 分钟回放，并执行同卡配对的 Watchdog 与 Drift Gate 微实验。主报告位于 `/home/hrx/sglang-trace-results/suite1-v3/FINAL_SUMMARY_REPORT.md`。专项结果位于同级的 `micro-ablations-v1/`。
+
+`eval_suite` 和 `smoke` 支持 `--temperature`，默认值为 0。遇到明确拒绝温度参数的 HTTP 400 时，客户端在本次运行的后续请求里省略该字段。每次尝试的请求温度、HTTP 状态与降级原因保存在 `agent.jsonl`。运行期的热点工作集以本窗实际命中的前缀路径去重计数，前缀匹配仍回看 300 秒。
+
+## v4 控制面复验
+
+从仓库根目录执行 `python3 -m experiments.online_tuner.run_v4`。它先把单测和 Milestone 1 的 A/A 重算写入 `suite1-v4/`，随后按卡运行四组昼夜轨迹和一组生产轨迹。两套实验使用同一份控制器。结果在 `/home/hrx/sglang-trace-results/suite1-v4/FINAL_V4_REPORT.md`，可用 `python3 -m experiments.online_tuner.v4_report` 从已完成的原始运行重建。
+
+验收对 Old/New 各自的 105 秒有效窗口计分，TTFT 截止于该窗关闭后 30 秒。候选窗内最后一个首 token 已出现时可以提前定案。长窗验收使用 VERIFY，回退后的 30 秒静置窗使用 TRIGGER。Watchdog 与慢回路共用一次回退静置，只有合规基线在相近负载下仍未回稳才会刷新 Old。

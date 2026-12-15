@@ -51,7 +51,6 @@ class PrefixHistory:
     def __init__(self, capacity=65536):
         self.root = {}
         self.recent = deque()
-        self.hot = 0
         self.capacity = capacity
 
     def arrive(self, t, ids):
@@ -64,15 +63,12 @@ class PrefixHistory:
             i = 0
             while i < len(old):
                 node = children[old[i]]
-                if node.count == 2:
-                    self.hot -= len(node.label)
                 node.count -= 1
                 if not node.count:
                     del children[old[i]]
                     break
                 i += len(node.label)
                 children = node.children
-        eta = self.hot / self.capacity
         children = self.root
         i = 0
         while i < len(ids):
@@ -91,13 +87,11 @@ class PrefixHistory:
                 parent.children[node.label[0]] = node
                 children[ids[i]] = parent
                 node = parent
-            if node.count == 1:
-                self.hot += n
             node.count += 1
             i += n
             children = node.children
         self.recent.append((t, ids))
-        return i, eta
+        return ids[:i].tobytes()
 
 
 @dataclass
@@ -105,18 +99,32 @@ class Request:
     rid: str
     start: float
     length: int
-    reuse: int
-    eta: float
+    matched_prefix: bytes
     times: list = field(default_factory=list)
     end: float | None = None
     out: int | None = None
 
 
-def pooled(*windows):
-    parts = tuple(p for w in windows for p in w)
-    assert all(a < b for a, b in parts)
-    assert all(b <= c for (_, b), (c, _) in zip(parts, parts[1:]))
-    return parts
+TOKEN_BYTES = array("I").itemsize
+
+
+def unique_hot_tokens(cohort):
+    # Packed paths sort by whole-token prefixes. The previous path contains
+    # the longest prefix already counted, including when one path ends inside another.
+    previous = b""
+    total = 0
+    for path in sorted({r.matched_prefix for r in cohort if r.matched_prefix}):
+        low, high = 0, min(len(previous), len(path)) // TOKEN_BYTES
+        while low < high:
+            mid = (low + high + 1) // 2
+            end = mid * TOKEN_BYTES
+            if previous[:end] == path[:end]:
+                low = mid
+            else:
+                high = mid - 1
+        total += len(path) // TOKEN_BYTES - low
+        previous = path
+    return total
 
 
 class Observation:
@@ -130,8 +138,8 @@ class Observation:
         self.preempts = []
 
     def arrive(self, rid, t, ids):
-        reuse, eta = self.history.arrive(t, ids)
-        r = Request(rid, t, len(ids), reuse, eta)
+        matched = self.history.arrive(t, ids)
+        r = Request(rid, t, len(ids), matched)
         self.requests[rid] = r
         return r
 
@@ -149,21 +157,23 @@ class Observation:
             arr = sorted(r.start for r in cohort if a <= r.start < b)
             iats.extend(y - x for x, y in zip(arr, arr[1:]))
         squash = lambda x: x / (1 + x)
-        reuse = sum(r.reuse for r in cohort) / sum(lengths)
+        reuse = sum(len(r.matched_prefix) for r in cohort) / (
+            TOKEN_BYTES * sum(lengths)
+        )
+        active_tokens = unique_hot_tokens(cohort)
         phi = (
             log(len(cohort) / total),
             log(avg(lengths)),
             squash(cv(iats)),
             squash(cv(lengths)),
             reuse,
-            squash(avg([r.eta for r in cohort])),
+            squash(active_tokens / self.history.capacity),
         )
         scores = []
         delays = []
         outputs = []
         pending = []
         frozen = []
-        undecided = 0
         for r in cohort:
             first = r.times[0] if r.times else float("inf")
             if first > next(b for a, b in parts if a <= r.start < b):
@@ -174,7 +184,6 @@ class Observation:
             delays.append(ttft)
             if first > asof:
                 pending.append(r.rid)
-                undecided += s <= 2
             if r.out is not None and r.end <= asof:
                 outputs.append(r.out)
         gaps = []
@@ -204,7 +213,7 @@ class Observation:
             "ret": (len(ret), len(active)),
         }
         j = sqrt(avg([s * s for s in scores]))
-        score = Score(counts, j, len(pending), undecided)
+        score = Score(counts, j, len(pending))
         samples = [s for s in self.samples if in_window(s["t"])]
 
         def vals(key):
@@ -237,6 +246,8 @@ class Observation:
             itl_p99=q(gaps, 0.99),
             ttft_p50=q(delays, 0.5),
             ttft_p95=q(delays, 0.95),
+            ttft_p99=q(delays, 0.99),
+            ttft_max=max(delays, default=None),
             tpot_ms=avg(tpots),
             waiting=avg(waiting),
             waiting_peak=max(waiting, default=0),
@@ -258,4 +269,11 @@ class Observation:
             arrivals=len(scores),
             counts=counts,
         )
-        return dict(phi=phi, e=e, score=score, pending=pending, frozen=frozen)
+        return dict(
+            phi=phi,
+            e=e,
+            score=score,
+            pending=pending,
+            frozen=frozen,
+            unique_hot_tokens=active_tokens,
+        )

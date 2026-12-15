@@ -6,7 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from .agent import Agent, DEFAULT
+from .agent import Agent, DEFAULT, append
 from .controller import Controller
 from .observation import TRIGGER
 from .server import Server
@@ -39,6 +39,7 @@ def main():
         choices=["mock", "gpt"],
     )
     p.add_argument("--model")
+    p.add_argument("--temperature", type=float, default=0)
     p.add_argument("--gpu", type=int, default=0)
     p.add_argument("--port", type=int, default=31961)
     p.add_argument("--root", type=Path)
@@ -49,15 +50,15 @@ def main():
     p.add_argument(
         "--entry-window",
         type=int,
-        choices=range(180, 301),
-        metavar="180..300",
-        default=180,
+        choices=range(120, 301),
+        metavar="120..300",
+        default=120,
     )
     p.add_argument("--theta-trigger", type=float, nargs=6, default=TRIGGER)
     p.add_argument("--top-k", type=int, default=5)
     p.add_argument("--min-requests", type=int, default=2)
     a = p.parse_args()
-    agent = Agent(a.agent_mode, a.model)
+    agent = Agent(a.agent_mode, a.model, temperature=a.temperature)
     if agent.mode == "gpt" and not agent.api_key:
         p.error(
             "set OPENAI_API_KEY in ~/.config/sglang-online-tuner/openai.ini or the environment"
@@ -73,6 +74,9 @@ def main():
     trace, n = make_trace(root)
     server = Server(root, a.gpu, a.port)
     io = Traffic(server, root, a.slo_ms, 1440)
+    agent.on_call = lambda row: append(
+        root / "agent.jsonl", dict(t=io.now(), event="http", **row)
+    )
     ctl = Controller(
         io,
         agent,

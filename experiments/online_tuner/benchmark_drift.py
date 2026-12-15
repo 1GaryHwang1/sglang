@@ -16,7 +16,7 @@ DIMENSIONS = (
 )
 
 
-def scan(directory):
+def scan(directory, output_path=None, extra_parts=()):
     manifest = json.loads((directory / "manifest.json").read_text())
     state = Observation()
     output = {}
@@ -27,8 +27,8 @@ def scan(directory):
     windows = []
     triggers = []
     anchor = previous = None
-    for end in range(180, int(manifest["seconds"]) + 1, 180):
-        start = end - 180
+    for end in range(120, int(manifest["seconds"]) + 1, 120):
+        start = end - 120
         view = state.view(((start, end),), end)
         phi = view["phi"]
         if anchor is None:
@@ -48,6 +48,7 @@ def scan(directory):
             start=start,
             end=end,
             phi=phi,
+            unique_hot_tokens=view["unique_hot_tokens"],
             n=len(ids),
             mean_out=sum(output[r.rid] for r in ids) / len(ids),
             norm=distance,
@@ -67,8 +68,14 @@ def scan(directory):
         triggers=triggers,
         theta=TRIGGER,
         coordinates=DIMENSIONS,
-        window_seconds=180,
+        window_seconds=120,
         anchor="first window, reset on confirmed change; arrival-only projection",
     )
-    write(directory / "drift.json", result)
+    result["additional_windows"] = []
+    for a, b in extra_parts:
+        v = state.view(((a, b),), b)
+        result["additional_windows"].append(
+            dict(start=a, end=b, phi=v["phi"], unique_hot_tokens=v["unique_hot_tokens"])
+        )
+    write(output_path or directory / "drift.json", result)
     return result

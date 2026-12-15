@@ -3,6 +3,7 @@
 import argparse
 import csv
 import fcntl
+import hashlib
 import json
 import shutil
 import time
@@ -38,7 +39,38 @@ METHODS = (
     "bandit",
     "ours",
 )
-ABLATIONS = ("no_whitebox", "no_history", "no_watchdog", "no_switchback")
+ABLATIONS = ("no_whitebox", "no_history", "no_watchdog", "no_drift_gate")
+
+
+RUNTIME_FILES = (
+    "agent.py",
+    "controller.py",
+    "observation.py",
+    "traffic.py",
+    "server.py",
+    "engine_observer.py",
+    "deb.py",
+    "baselines.py",
+    "benchmark_static.py",
+    "eval_suite.py",
+)
+
+
+def runtime_digest():
+    root = Path(__file__).parent
+    digest = hashlib.sha256()
+    for filename in RUNTIME_FILES:
+        digest.update((filename + ":" + sha(root / filename)).encode())
+    return digest.hexdigest()
+
+
+def require_space():
+    free = shutil.disk_usage(DATA).free
+    if free < 2 * 1024**3:
+        raise OSError(
+            f"Stopping before replay: {free / 1024**3:.2f} GiB available in {DATA}"
+        )
+    return free
 
 
 def read(path):
@@ -147,7 +179,14 @@ def seal(path, info, result):
         raise ValueError("incomplete evaluation")
     export_windows(path, result)
     write(path / "result.json", result)
-    # Written last, after Docker logs and fixed windows have been flushed.
+    names = artifact_names(path, info)
+    write(
+        path / "complete.json",
+        dict(spec=info, hashes={n: sha(path / n) for n in names}),
+    )
+
+
+def artifact_names(path, info):
     names = [
         "result.json",
         "run.json",
@@ -166,20 +205,25 @@ def seal(path, info, result):
             ["agent.jsonl", "history.jsonl", "blacklist.jsonl", "windows.jsonl"]
         )
     names.extend(p.name for p in path.glob("server-*.log") if p.name not in names)
-    write(
-        path / "complete.json",
-        dict(spec=info, hashes={n: sha(path / n) for n in names}),
-    )
+    return names
 
 
 def complete(path, spec):
     marker = path / "complete.json"
     if not marker.exists():
         return False
-    saved = read(marker)
-    return saved["spec"] == spec and all(
-        (path / n).is_file() and sha(path / n) == h for n, h in saved["hashes"].items()
-    )
+    try:
+        saved = read(marker)
+        hashes = saved["hashes"]
+        return (
+            saved["spec"] == spec
+            and set(artifact_names(path, spec)) <= hashes.keys()
+            and all(
+                (path / n).is_file() and sha(path / n) == h for n, h in hashes.items()
+            )
+        )
+    except (OSError, KeyError, ValueError, TypeError):
+        return False
 
 
 def reuse_default(source, path, trace, spec):
@@ -270,6 +314,7 @@ def execute(path, trace, manifest, info, b_name):
                 "gpt",
                 info["model"],
                 system=system,
+                temperature=info["temperature"],
                 on_call=lambda row: append(
                     path / "agent.jsonl", dict(t=io.now(), event="http", **row)
                 ),
@@ -283,11 +328,12 @@ def execute(path, trace, manifest, info, b_name):
             agent,
             initial,
             path,
+            entry=info["entry_window"],
             k=0 if info["no_history"] or method in ("heuristic", "bandit") else 5,
             policy_only=method == "policy_only",
             whitebox=not info["no_whitebox"],
             watchdog=not info["no_watchdog"],
-            switchback=not info["no_switchback"],
+            drift_gate=not info["no_drift_gate"],
         )
     try:
         server.start()
@@ -353,8 +399,10 @@ def parser():
     p.add_argument("--suite", choices=PINS, default="suite1_diurnal")
     p.add_argument("--static-name", choices=("hrrn", "spf", "spf32", "d64"))
     p.add_argument("--gpu", type=int, choices=(0, 1), required=True)
-    p.add_argument("--root", type=Path, default=ROOT)
+    p.add_argument("--root", type=Path)
     p.add_argument("--model", default="gpt-6.2-sol")
+    p.add_argument("--temperature", type=float, default=0)
+    p.add_argument("--replicate", type=int, choices=(1, 2))
     p.add_argument("--reuse-default", type=Path)
     for name in ABLATIONS:
         p.add_argument("--" + name.replace("_", "-"), action="store_true")
@@ -364,6 +412,8 @@ def parser():
 def main():
     p = parser()
     a = p.parse_args()
+    if a.replicate and (a.method != "ours" or any(getattr(a, k) for k in ABLATIONS)):
+        p.error("replicates apply to the full system")
     if bool(a.static_name) != (a.method == "static_cfg"):
         p.error("static_cfg requires --static-name")
     if any(getattr(a, k) for k in ABLATIONS) and a.method != "ours":
@@ -374,18 +424,26 @@ def main():
         a.method != "static_default" or a.suite != "suite1_diurnal"
     ):
         p.error("expected a Suite 1 default run")
+    if a.root is None:
+        a.root = DATA / (
+            "suite1-v2" if a.suite == "suite1_diurnal" else "suite2-main-v1"
+        )
     trace, m = frozen(a.suite)
     info = dict(
         suite=a.suite,
         method=a.method,
         model=a.model if a.method in ("policy_only", "ours") else None,
         static_name=a.static_name,
+        temperature=a.temperature if a.method in ("policy_only", "ours") else None,
+        replicate=a.replicate,
         gpu=a.gpu,
         trace_sha256=m["sha256"],
-        seconds=m["seconds"],
+        seconds=int(m["seconds"]),
+        runtime_sha256=runtime_digest(),
         planned=m["requests"],
         max_workers=900,
         slo_ms=120,
+        entry_window=120,
         **{k: getattr(a, k) for k in ABLATIONS},
     )
     name = "-".join(
@@ -393,6 +451,8 @@ def main():
         for k in [a.method, a.static_name, *[k for k in ABLATIONS if getattr(a, k)]]
         if k
     )
+    if a.replicate:
+        name += f"-r{a.replicate}"
     a.root.mkdir(parents=True, exist_ok=True)
     path = a.root / name
     with (
@@ -404,6 +464,7 @@ def main():
         if complete(path, info):
             print(f"Verified complete: {path}", flush=True)
             return
+        require_space()
         b_name = (
             select_oracle_b(a.root, trace, a.gpu)
             if a.method == "per_stage_oracle"
@@ -411,6 +472,7 @@ def main():
         )
         archive(path)
         path.mkdir()
+        (path / "trace.jsonl").symlink_to(trace)
         write(path / "run.json", info)
         if a.reuse_default:
             reuse_default(a.reuse_default, path, trace, info)

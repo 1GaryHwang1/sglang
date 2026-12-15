@@ -39,6 +39,8 @@ METRICS = {
     "eviction_count",
     "evicted_tokens",
     "tpot_ms",
+    "ttft_p99",
+    "ttft_max",
 }
 SYSTEM = """You tune an SGLang instance. First diagnose a physical bottleneck using the supplied arrival features
 and engine measurements. Then propose one coupled action from the allowed values within startup limits.
@@ -69,6 +71,9 @@ long requests under pressure. spf favors short uncached prefill work and can red
 head-of-line blocking for heterogeneous inputs. hrrn favors short work with aging to
 limit starvation. lpm prioritizes long matching prefixes and can improve RadixCache
 hits while delaying cold requests. lof favors long expected outputs.
+- When ttft_p99 or ttft_max is far above ttft_p50 while running is high, a short-job-first
+policy such as spf may be starving a small number of long requests. Consider aging with hrrn,
+or fcfs with mixed chunks disabled to balance long-tail TTFT and decode ITL.
 - max_running_requests bounds concurrency and decode batch size. At high KV usage with a
 positive cache_capture_gap or retractions, a tighter cap can free evictable KV capacity
 and preserve reusable prefixes, at the cost of additional admission waiting.
@@ -206,7 +211,8 @@ def effects(old, new, predicted):
 
 
 class Agent:
-    def __init__(self, mode, model=None, *, system=SYSTEM, on_call=None):
+    def __init__(self, mode, model=None, *, system=SYSTEM, on_call=None, temperature=0):
+        self.temperature = temperature
         self.system = system
         self.on_call = on_call
         config = configparser.ConfigParser(interpolation=None)
@@ -306,7 +312,6 @@ class Agent:
             )
         import requests
 
-        url = self.base_url.rstrip("/") + "/chat/completions"
         payload = dict(
             model=self.model,
             messages=[
@@ -315,9 +320,27 @@ class Agent:
             ],
             response_format={"type": "json_object"},
         )
+        if self.temperature is not None:
+            payload["temperature"] = self.temperature
+        try:
+            return self._post(payload)
+        except requests.HTTPError as exc:
+            if not getattr(exc, "unsupported_temperature", False):
+                raise
+            self.temperature = None
+            return self._post({k: v for k, v in payload.items() if k != "temperature"})
+
+    def _post(self, payload):
+        import requests
+
+        url = self.base_url.rstrip("/") + "/chat/completions"
         start = time.monotonic()
         record = dict(
-            model=self.model, status=None, prompt_tokens=None, completion_tokens=None
+            model=self.model,
+            temperature=payload.get("temperature"),
+            status=None,
+            prompt_tokens=None,
+            completion_tokens=None,
         )
         try:
             response = requests.post(
@@ -328,7 +351,32 @@ class Agent:
                 allow_redirects=False,
             )
             record["status"] = response.status_code
-            response.raise_for_status()
+            try:
+                response.raise_for_status()
+            except requests.HTTPError as exc:
+                message = response.text.lower()
+                if (
+                    response.status_code == 400
+                    and "temperature" in payload
+                    and "temperature" in message
+                    and any(
+                        term in message
+                        for term in (
+                            "unsupported",
+                            "not support",
+                            "doesn't support",
+                            "only",
+                            "not allowed",
+                            "not permitted",
+                            "unrecognized",
+                            "unknown parameter",
+                            "not available",
+                        )
+                    )
+                ):
+                    exc.unsupported_temperature = True
+                    record["fallback"] = "retry_without_temperature"
+                raise
             data = response.json()
             usage = data.get("usage") or {}
             for key in ("prompt_tokens", "completion_tokens"):

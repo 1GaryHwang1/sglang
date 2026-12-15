@@ -4,24 +4,32 @@ import time
 from math import hypot
 from .agent import ACTIONS, DIRECTIONS, METRICS, History, append, effects, validate
 from .baselines import OUTCOMES, POLICY_ACTIONS, scalar_reward, visible_history
-from .deb import ACCEPT, ALPHA, bounded, lower
-from .observation import TRIGGER, cosine, pooled, shift
+from .deb import ACCEPT, ALPHA, decide, lower
+from .observation import TRIGGER, VERIFY, cosine, shift
 from .traffic import EngineError, Horizon
 
 
-def comparable(a, b):
-    return a and b and hypot(*shift(a["phi"], b["phi"])) < 1
+def comparable(a, b, theta=VERIFY):
+    return a and b and hypot(*shift(a["phi"], b["phi"], theta)) < 1
+
+
+def persistent_shift(previous, current):
+    return (
+        previous is not None
+        and current is not None
+        and min(hypot(*previous), hypot(*current)) >= 1
+        and cosine(previous, current) >= 0.5
+    )
 
 
 def diverging(v):
     e = v["e"]
-    return e["waiting_last"] > max(4, 2 * e["waiting_first"] + 1)
+    return e["waiting_last"] - e["waiting_first"] > max(4, 0.25 * e["waiting_first"])
 
 
-def recovered(base, v):
+def settled(base, v):
     return (
-        comparable(base, v)
-        and not diverging(v)
+        not diverging(v)
         and v["e"]["waiting"] <= max(3, 1.5 * base["e"]["waiting"] + 1)
         and v["e"]["j2"] <= max(0.3, 1.5 * base["e"]["j2"])
     )
@@ -32,7 +40,18 @@ def after_snapshot(view):
     counts = view["score"].counts if view else {}
     metrics = {
         k: telemetry.get(k)
-        for k in ("itl_p99", "j2", "cache_hit_rate", "retract", "waiting", "kv_usage")
+        for k in (
+            "itl_p99",
+            "j2",
+            "ttft_p50",
+            "ttft_p95",
+            "ttft_p99",
+            "ttft_max",
+            "cache_hit_rate",
+            "retract",
+            "waiting",
+            "kv_usage",
+        )
     }
     breaches = []
     for name, limit in ALPHA.items():
@@ -47,16 +66,32 @@ def after_snapshot(view):
     )
 
 
+def window_duration(view, default):
+    parts = view.get("parts")
+    return sum(b - a for a, b in parts) if parts else default
+
+
+def queue_slope(view, default_seconds):
+    e = view["e"]
+    duration = window_duration(view, default_seconds)
+    # The centers of the first and last thirds are two thirds of a window apart.
+    return (e["waiting_last"] - e["waiting_first"]) / (2 / 3 * duration)
+
+
 def disaster(base, v, slo, window_seconds=15):
     e = v["e"]
     b = base["e"]
+    base_seconds = window_duration(base, 105)
+    v_seconds = window_duration(v, window_seconds)
+    base_slope = max(0.0, queue_slope(base, 105))
+    v_slope = queue_slope(v, window_seconds)
     return {
         k
         for k, test in {
             "itl": (e["itl_p99"] or 0) > max(2 * slo, 1.5 * (b["itl_p99"] or 0)),
-            "waiting": diverging(v) and e["waiting"] > max(4, 2 * b["waiting"] + 1),
-            "retract": (e["retract"] or 0) / window_seconds
-            > max(3 / 15, 3 * (b["retract"] or 0) / 105),
+            "waiting": e["waiting"] > 10 and v_slope > max(0.5, 1.5 * base_slope),
+            "retract": (e["retract"] or 0) / v_seconds
+            > max(3 / 15, 3 * (b["retract"] or 0) / base_seconds),
         }.items()
         if test
     }
@@ -76,7 +111,7 @@ class Controller:
         agent,
         initial,
         root,
-        entry=180,
+        entry=120,
         theta=TRIGGER,
         k=5,
         min_requests=2,
@@ -85,11 +120,11 @@ class Controller:
         policy_only=False,
         whitebox=True,
         watchdog=True,
-        switchback=True,
+        drift_gate=True,
     ):
         self.whitebox = whitebox
         self.watchdog = watchdog
-        self.switchback = switchback
+        self.drift_gate = drift_gate
         self.actions = POLICY_ACTIONS if policy_only else ACTIONS
         self.metrics = METRICS if whitebox else METRICS & OUTCOMES
         self.io = io
@@ -141,6 +176,7 @@ class Controller:
                 dict(
                     t=self.io.now(),
                     label=label,
+                    asof=asof,
                     parts=parts,
                     phi=v["phi"],
                     **v["e"],
@@ -168,6 +204,13 @@ class Controller:
                     prev = set()
         return ((start + 15, start + 120),)
 
+    def anchor_shift(self, phi, window_start, ref=None):
+        ref = self.anchor if ref is None else ref
+        if ref is None:
+            return None
+        vector = shift(ref, phi, self.theta)
+        return (*vector[:4], 0, 0) if window_start < 300 else vector
+
     def propose(self, base, reflection):
         errors = []
         for _ in range(3):
@@ -188,8 +231,8 @@ class Controller:
                 else [],
                 rejection_feedback=list(errors),
             )
-            if self.anchor is not None:
-                v = shift(self.anchor, base["phi"], self.theta)
+            v = self.anchor_shift(base["phi"], base["parts"][0][0])
+            if v is not None:
                 context["anchor_shift"] = dict(
                     vector=v,
                     norm=hypot(*v),
@@ -240,42 +283,30 @@ class Controller:
     def evaluate(self, old_parts, new_parts, old, c):
         n = self.view(new_parts, "trial")
         o = self.view(old_parts, "baseline")
-        if not o or not n:
+        if (
+            not o
+            or not n
+            or not all(total for v in (o, n) for _, total in v["score"].counts.values())
+        ):
             self.log("insufficient_evidence", reason="empty or undersized trial window")
             return "inconclusive", o, n
-        if self.switchback and not comparable(o, n):
-            self.log("switchback")
-            old_parts = self.block(old, None, "Old-switchback")
-            o = self.view(old_parts, "fresh_old")
-            if not o:
-                self.log(
-                    "insufficient_evidence", reason="empty or undersized Old switchback"
-                )
-                return "inconclusive", o, n
-            if not comparable(o, n):
-                second = self.block(c, o, "New2")
-                new_parts = pooled(new_parts, second)
-                n = self.view(new_parts, "ABA")
-                if not comparable(o, n):
-                    self.log(
-                        "inconclusive_drift" if n else "insufficient_evidence",
-                        reason="ABA comparison",
-                    )
-                    return "inconclusive", o, n
+        if self.drift_gate and not comparable(o, n):
+            return "inconclusive_drift", o, n
         changed = {k for k in c if c[k] != old[k]}
         if changed == {"radix_eviction_policy"} and not n["e"]["eviction_count"]:
             self.log("insufficient_evidence", reason="no observed eviction")
             return "inconclusive", o, n
-        close = max(old_parts[-1][1], new_parts[-1][1])
+        old_close, new_close = old_parts[-1][1], new_parts[-1][1]
+        self.io.wait(old_close + 30)
+        o = self.view(old_parts, "old_tail", asof=old_close + 30)
         for grace in (0, 15, 30):
-            self.io.wait(close + grace)
-            o = self.view(old_parts, "old_tail")
-            n = self.view(new_parts, "new_tail")
-            decision = bounded(o["score"], n["score"])
-            if decision != "inconclusive":
-                return decision, o, n
-        self.log("insufficient_evidence", reason="tail or exposure unresolved at +30s")
-        return "inconclusive", o, n
+            self.io.wait(new_close + grace)
+            n = self.view(new_parts, "new_tail", asof=new_close + grace)
+            if not n or not n["score"].pending:
+                break
+        if not o or not n:
+            return "inconclusive", o, n
+        return decide(o["score"], n["score"]), o, n
 
     def fault(self, tried, old, reason):
         self.history.block(tried, reason)
@@ -316,12 +347,19 @@ class Controller:
             recovery = self.view(((t, t + 30),), "recovery")
             stable = (
                 recovery
-                and recovered(base, recovery)
-                and comparable(exc.view, recovery)
+                and comparable(base, recovery, TRIGGER)
+                and comparable(exc.view, recovery, TRIGGER)
                 and not disaster(base, recovery, self.slo, window_seconds=30)
+                and (base["score"].flags() or settled(base, recovery))
             )
             decision = "watchdog_reject" if stable else "inconclusive"
-            self.log("tier1", reason=str(exc), attribution=decision)
+            self.log(
+                "tier1",
+                reason=str(exc),
+                attribution=decision,
+                base_breaches=sorted(base["score"].flags()),
+                rollback_ack=t,
+            )
             return decision, base, exc.view
 
     def exit(self, status, v):
@@ -348,7 +386,7 @@ class Controller:
         self.last_safe = self.current
         old = self.current.copy()
         base = self.view(parts, "before")
-        if not base:
+        if not base or not all(n for _, n in base["score"].counts.values()):
             return
         self.log("episode", reason=why, baseline=old)
         if self.agent.mode == "bandit":
@@ -369,10 +407,11 @@ class Controller:
                     decision, o, n = self.trial(c, old, base, parts)
                 except Horizon:
                     decision = "inconclusive"
-                if decision in ACCEPT:
-                    if self.current != c:
-                        self.switch(c, "commit_after_switchback")
-                elif self.current != old:
+                if (
+                    decision not in ACCEPT
+                    and decision != "inconclusive_drift"
+                    and self.current != old
+                ):
                     self.switch(old, "rollback")
             except EngineError as exc:
                 self.fault(exc.config or self.current, old, str(exc))
@@ -394,7 +433,9 @@ class Controller:
                 observed_effects=delta,
                 verdict=decision,
                 trigger_reason=why,
-                accepted=decision in ACCEPT,
+                accepted=(
+                    None if decision == "inconclusive_drift" else decision in ACCEPT
+                ),
                 **after_snapshot(n),
                 bottleneck_diagnosis=proposal["bottleneck_diagnosis"],
                 effect_matches=matches,
@@ -402,17 +443,44 @@ class Controller:
             )
             if self.agent.mode == "bandit":
                 reward = -1.0 if decision in ("tier0", "watchdog_reject") else None
-                if reward is None and n and decision != "inconclusive":
+                if (
+                    reward is None
+                    and n
+                    and decision not in ("inconclusive", "inconclusive_drift")
+                ):
                     reward = scalar_reward(n["score"])
                 self.agent.observe(c, (n or base)["phi"], reward)
                 row["reward"] = reward
             self.history.record(row)
             feedback.append(row)
-            self.log("trial_result", attempt=attempt, decision=decision)
+            self.log(
+                "trial_result",
+                attempt=attempt,
+                decision=decision,
+                verify_norm=hypot(*shift(o["phi"], n["phi"])) if o and n else None,
+            )
+            if decision == "inconclusive_drift":
+                self.last_safe = c
+                self.cool_until = 0
+                self.hold_until = 0
+                self.hold_baseline = None
+                self.prev_flags = set(row["after_breaches"])
+                if self.anchor is None:
+                    self.anchor = n["phi"]
+                vector = self.anchor_shift(n["phi"], n["parts"][0][0])
+                self.prev_shift = vector
+                self.log(
+                    "inconclusive_drift",
+                    config=c,
+                    anchor=self.anchor,
+                    W_after=n["phi"],
+                    prev_shift=vector,
+                    prev_flags=sorted(self.prev_flags),
+                )
+                return n["parts"][-1][1]
             if decision in ("repair", "gain"):
                 return self.exit("commit", n)
             if decision == "severity_gain":
-                # Use the actual scored candidate cohort, including both wings after ABA.
                 old, base, parts = c, n, n["parts"]
                 banked = n
                 self.last_safe = c
@@ -432,14 +500,26 @@ class Controller:
                 base = o or base
                 status = "budget_exhausted"
                 break
+            if decision == "watchdog_reject":
+                continue
             t = self.io.now()
             try:
                 self.io.wait(t + 30)
                 v = self.view(((t, t + 30),), "retry_recovery")
-                if not v or diverging(base) or not recovered(base, v):
+                if not comparable(base, v, TRIGGER):
+                    return self.exit("inconclusive", base)
+                if not base["score"].flags() and not settled(base, v):
+                    self.log(
+                        "refresh_needed",
+                        base_breaches=sorted(base["score"].flags()),
+                        base_parts=parts,
+                        recovery_parts=v["parts"],
+                    )
                     parts = self.block(old, None, "Old-refresh")
                     fresh = self.view(parts, "retry_baseline")
-                    if not fresh:
+                    if not fresh or not all(
+                        n for _, n in fresh["score"].counts.values()
+                    ):
                         break
                     base = fresh
             except Horizon:
@@ -461,7 +541,7 @@ class Controller:
 
     def steady(self, start):
         next_guard = start + 120
-        previous_hold_drift = False
+        previous_hold_drift = None
         entry_start = start
         next_entry = start + self.entry
         while min(next_guard, next_entry) <= self.io.seconds:
@@ -481,16 +561,15 @@ class Controller:
                     else set()
                 )
                 in_hold = end < self.hold_until and self.hold_baseline is not None
-                hold_drift = bool(
-                    in_hold
-                    and v
-                    and hypot(*shift(self.hold_baseline["phi"], v["phi"], self.theta))
-                    >= 1
+                hold_drift = (
+                    self.anchor_shift(v["phi"], end - 120, self.hold_baseline["phi"])
+                    if in_hold and v
+                    else None
                 )
                 if new & self.prev_flags:
                     if (
                         not in_hold
-                        or (previous_hold_drift and hold_drift)
+                        or persistent_shift(previous_hold_drift, hold_drift)
                         or v["e"]["j2"] > 1.5 * self.hold_baseline["e"]["j2"]
                     ):
                         reason = "guard:" + ",".join(sorted(new & self.prev_flags))
@@ -498,7 +577,7 @@ class Controller:
                 self.prev_flags = new
             if end == next_entry:
                 v = self.view(((entry_start, end),), "entry", end)
-                warmup = entry_start < 300
+                window_start = entry_start
                 if not v and end - entry_start < 300:
                     next_entry = entry_start + 300
                 else:
@@ -507,9 +586,7 @@ class Controller:
                 if v:
                     if self.anchor is None:
                         self.anchor = v["phi"]
-                    vector = shift(self.anchor, v["phi"], self.theta)
-                    if warmup:
-                        vector = (*vector[:4], 0, 0)
+                    vector = self.anchor_shift(v["phi"], window_start)
                     headroom = (
                         v["e"]["itl_p99"] is not None
                         and v["e"]["itl_p99"] < 0.5 * self.slo
@@ -517,9 +594,7 @@ class Controller:
                         and v["e"]["waiting"] < 1
                     )
                     if (
-                        self.prev_shift
-                        and min(hypot(*vector), hypot(*self.prev_shift)) >= 1
-                        and cosine(vector, self.prev_shift) >= 0.5
+                        persistent_shift(self.prev_shift, vector)
                         and not headroom
                         and not self.prev_flags
                         and end >= self.cool_until
@@ -530,10 +605,9 @@ class Controller:
                 elif entry_start == end:
                     self.prev_shift = None
             if reason and self.io.now() + 120 < self.io.seconds:
-                self.episode(((end - 105, end),), reason)
-                previous_hold_drift = False
-                start = self.io.now()
-                entry_start = start
-                next_guard = start + 120
-                next_entry = start + self.entry
+                trial_end = self.episode(((end - 105, end),), reason)
+                previous_hold_drift = None
+                entry_start = self.io.now() if trial_end is None else trial_end
+                next_guard = entry_start + 120
+                next_entry = entry_start + self.entry
         self.io.wait(self.io.seconds)

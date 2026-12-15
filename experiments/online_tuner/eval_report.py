@@ -186,7 +186,7 @@ def recurrence(lines, run):
 
 
 def mechanisms(lines, run):
-    events, agent = run["events"], run["agent"]
+    events = run["events"]
     recurrence(lines, run)
     lines += [
         "",
@@ -252,11 +252,14 @@ def mechanisms(lines, run):
             + ("，".join(after) if after else "0 条")
             + "。",
             "事件的时序可识别与尖峰重叠的决策窗。一次有尖峰的回放只能检验观测到的控制行为。",
-            "",
-            "## Ours 事件时间线",
-            "",
         ]
     )
+    event_timeline(lines, run)
+
+
+def event_timeline(lines, run):
+    events, agent = run["events"], run["agent"]
+    lines += ["", "## Ours 事件时间线", ""]
     timeline = []
     for e in events:
         detail = [

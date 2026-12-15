@@ -9,7 +9,7 @@ from statistics import fmean
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from online_tuner.deb import Score, bounded, lower
+from online_tuner.deb import Score, decide, lower
 
 from prepare import WIDTHS
 from traces import write
@@ -48,50 +48,40 @@ def repair(before, after, unit, delta, material=0.2):
 
 
 def performance(old, new, threshold, grace):
-    lag = {"close": 0, "15": 15, "30": 30, "full": math.inf}[grace]
-    asof = new["close"] + lag
-    unfinished_old = [row for row in old["frozen"] if row[2] > asof]
-    old_sq = old["arrivals"] * old["j_full"] ** 2
-    for _, arrived, first, budget in unfinished_old:
-        old_sq -= ((first - arrived) / budget) ** 2 - ((asof - arrived) / budget) ** 2
-    old_lb = math.sqrt(max(0, old_sq) / old["arrivals"])
-    bound = old_lb * (1 - threshold)
-    if new["j_" + grace] > bound and not unfinished_old:
-        return "keep"
-    if new["j_" + grace] <= bound and not new["pending_" + grace]:
-        return "gain"
-    return "inconclusive"
+    return (
+        "gain" if new["j_" + grace] <= old["j_" + grace] * (1 - threshold) else "keep"
+    )
 
 
-def verdict(old, new, unit, delta, threshold, grace):
-    cutoff = new["close"] + {"close": 0, "15": 15, "30": 30, "full": math.inf}[grace]
+def at(w, unit, grace=30):
+    cutoff = w["close"] + grace
+    k = w["ttft_k_close"]
+    sq = w["arrivals"] * w["j_close"] ** 2
+    pending = 0
+    for _, arrived, first, budget in w["frozen"]:
+        initial = (w["close"] - arrived) / budget
+        current = (min(cutoff, first) - arrived) / budget
+        sq += current**2 - initial**2
+        k += int(current > 2) - int(initial > 2)
+        pending += first > cutoff
+    return Score(
+        {"token": w[unit], "ret": w["ret"], "ttft": (k, w["arrivals"])},
+        math.sqrt(sq / w["arrivals"]),
+        pending,
+    )
 
-    def at(w):
-        k = w["ttft_k_close"]
-        sq = w["arrivals"] * w["j_close"] ** 2
-        pending = undecided = 0
-        for _, arrived, first, budget in w["frozen"]:
-            initial = (w["close"] - arrived) / budget
-            current = (min(cutoff, first) - arrived) / budget
-            sq += current**2 - initial**2
-            k += int(current > 2) - int(initial > 2)
-            pending += first > cutoff
-            undecided += first > cutoff and current <= 2
-        return Score(
-            {"token": w[unit], "ret": w["ret"], "ttft": (k, w["arrivals"])},
-            math.sqrt(sq / w["arrivals"]),
-            pending,
-            undecided,
-        )
 
-    return bounded(at(old), at(new), delta, threshold)
+def verdict(old, new, unit, delta, threshold):
+    return decide(at(old, unit), at(new, unit), delta, threshold)
 
 
 def load(root, name, r):
     return json.loads((root / r / (name + ".json")).read_text())
 
 
-def evaluate(root):
+def evaluate(root, output=None):
+    output = output or root
+    output.mkdir(parents=True, exist_ok=True)
     groups = {}
     refs = {}
     for r in REGIMES:
@@ -312,7 +302,7 @@ def evaluate(root):
             for unit in UNITS:
                 for delta in (0.05, 0.01):
                     decision = (
-                        verdict(o, n, unit, delta, margin, "30")
+                        verdict(o, n, unit, delta, margin)
                         if p["comparable"]
                         else "incomparable"
                     )
@@ -340,7 +330,7 @@ def evaluate(root):
         worst=worst,
         pooled=pooled,
     )
-    write(root / "recommendation.json", recommendation)
+    write(output / "recommendation.json", recommendation)
     for name, data in dict(
         pairs=pairs,
         passage=passage,
@@ -353,11 +343,13 @@ def evaluate(root):
         tails=tail,
         decisions=accepted,
     ).items():
-        write(root / (name + ".json"), data)
-        save_csv(root / (name + ".csv"), data)
+        write(output / (name + ".json"), data)
+        save_csv(output / (name + ".csv"), data)
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("root", type=Path)
-    evaluate(p.parse_args().root)
+    p.add_argument("--output", type=Path)
+    args = p.parse_args()
+    evaluate(args.root, args.output)

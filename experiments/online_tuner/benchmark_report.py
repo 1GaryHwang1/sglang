@@ -286,6 +286,7 @@ def report(root):
                 lines.append(
                     f"| {w['start']}–{w['end']} | {w['arrivals']} | {w['waiting']:.2f} | {w['waiting_peak']} | {w['j2']:.3f} |"
                 )
+    drift = read(suite / "drift.json")
     lines += [
         "",
         "## Qwen-Bailian 连续切片",
@@ -296,12 +297,11 @@ def report(root):
         "",
         f"逐块校验 {m['unique_hashes']:,} 个 hash，每个映射为 16 个普通词表 ID。兄弟分支首 token 唯一，完整块编码可逆；末块按真实长度截断。源 SHA-256 `{m['source_sha256']}`。四份原始日志的 5 分钟调查见 [source-survey.json](source-survey.json)。",
         "",
-        "离线画像采用 180 秒不重叠窗、5 分钟滚动前缀树、两窗同向确认。检测后刷新外生参考锚点。以下是路径②入口侧候选唤醒；完整在线唤醒还取决于实际配置的 headroom、护栏与冷却。",
+        f"离线画像采用 {drift['window_seconds']} 秒不重叠窗、5 分钟滚动前缀树、两窗同向确认。检测后刷新外生参考锚点。以下是路径②入口侧候选唤醒；完整在线唤醒还取决于实际配置的 headroom、护栏与冷却。",
         "",
         "| 回放分钟 | 原始分钟 | 主导维度 | 偏移范数 | 余弦 |",
         "|---:|---:|---|---:|---:|",
     ]
-    drift = read(suite / "drift.json")
     for w in drift["triggers"]:
         lines.append(
             f"| {w['end'] / 60:g} | {(m['source_seconds'][0] + w['end'] / m['time_scale']) / 60:.2f} | {w['dominant']} | {w['norm']:.2f} | {w['cosine']:.2f} |"
