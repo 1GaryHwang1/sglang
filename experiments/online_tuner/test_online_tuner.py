@@ -1117,6 +1117,18 @@ class ControllerTests(unittest.TestCase):
 
 
 class RunIntegrityTests(unittest.TestCase):
+    def test_v4_watchdog_replays_queue_height_and_recovery_duration(self):
+        from .v4_report import v4_watchdog_signals
+
+        base = dict(waiting=129, waiting_first=87, waiting_last=171, itl_p99=120, retract=0)
+        watch = dict(waiting=220, waiting_first=214, waiting_last=226, itl_p99=240, retract=4)
+        self.assertEqual(
+            v4_watchdog_signals(base, watch, 120, prev_waiting=220), {"waiting", "retract"}
+        )
+        self.assertEqual(v4_watchdog_signals(base, watch, 120, prev_waiting=221), {"retract"})
+        recovery = dict(watch, waiting_last=215, itl_p99=241)
+        self.assertEqual(v4_watchdog_signals(base, recovery, 120, 30), {"itl"})
+
     def test_disk_reserve_and_incomplete_marker(self):
         from .eval_suite import complete, require_space
 

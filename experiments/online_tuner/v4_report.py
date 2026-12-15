@@ -5,7 +5,7 @@ from math import isclose
 from statistics import fmean
 
 from .benchmark_static import trace_rows
-from .controller import comparable, disaster, settled
+from .controller import comparable, settled
 from .deb import ACCEPT, Score, decide
 from .eval_report import RUNS, STAGES, changes, num, percentage, rows, table
 from .eval_suite import DATA, PINS, complete, frozen, read, runtime_digest
@@ -17,6 +17,7 @@ from .v3_report import NEW, micro_results
 
 RERUN_BAILIAN = DATA / "suite2-v4-rerun-20261211"
 INITIAL_BAILIAN_LABEL = "ours-r1（首轮）"
+V4_RUNTIME_SHA256 = "cc15aa9f9fd0e960456f67094da3643474cf3f5bdb4b3d7109ec56f2fd108ac6"
 
 
 def sealed(path, suite):
@@ -76,6 +77,24 @@ def comparison(suite):
 
 def as_view(w):
     return dict(e=w, phi=w["phi"], score=Score(w["counts"], w["j2"], len(w["pending"])))
+
+
+def v4_watchdog_signals(base, window, slo, window_seconds=15, *, prev_waiting=None):
+    """Replay the queue-height and rate thresholds used by the archived v4 runs."""
+    signals = set()
+    if (window["itl_p99"] or 0) > max(2 * slo, 1.5 * (base["itl_p99"] or 0)):
+        signals.add("itl")
+    if (
+        window["waiting_last"] > window["waiting_first"] + 1
+        and (prev_waiting is None or window["waiting"] >= prev_waiting)
+        and window["waiting"] > max(10, 1.5 * base["waiting"] + 5)
+    ):
+        signals.add("waiting")
+    if (window["retract"] or 0) / window_seconds > max(
+        3 / 15, 3 * (base["retract"] or 0) / 105
+    ):
+        signals.add("retract")
+    return signals
 
 
 def audit_trials(run):
@@ -160,17 +179,17 @@ def audit_trials(run):
             rec = as_view(recoveries[0])
             b = as_view(base)
             previous = watches[-3]["waiting"] if len(watches) >= 3 else None
-            danger = disaster(
-                b, as_view(watches[-2]), 120, prev_waiting=previous
-            ) & disaster(
-                b, as_view(watches[-1]), 120, prev_waiting=watches[-2]["waiting"]
+            danger = v4_watchdog_signals(
+                base, watches[-2], 120, prev_waiting=previous
+            ) & v4_watchdog_signals(
+                base, watches[-1], 120, prev_waiting=watches[-2]["waiting"]
             )
             assert (
                 danger
                 and comparable(b, rec, TRIGGER)
                 and comparable(as_view(watches[-1]), rec, TRIGGER)
             )
-            assert not disaster(b, rec, 120, 30) and (
+            assert not v4_watchdog_signals(base, recoveries[0], 120, 30) and (
                 b["score"].flags() or settled(b, rec)
             )
             assert isclose(
@@ -228,7 +247,9 @@ def audit_trials(run):
     return checks, details
 
 
-def verify_replay(run, suite, gpu, expected, display_name=None):
+def verify_replay(
+    run, suite, gpu, expected, display_name=None, *, expected_runtime_sha256=None
+):
     path, r = run["path"], run["result"]
     restarts = len(list(path.glob("launch-*.json"))) - 1
     spec = read(path / "run.json")
@@ -238,7 +259,9 @@ def verify_replay(run, suite, gpu, expected, display_name=None):
         method="ours",
         temperature=0,
         model="gpt-6.2-sol",
-        runtime_sha256=runtime_digest(),
+        runtime_sha256=(
+            runtime_digest() if expected_runtime_sha256 is None else expected_runtime_sha256
+        ),
         max_workers=900,
         seconds=3600,
         slo_ms=120,
@@ -386,7 +409,7 @@ def suite1_details(lines, runs):
     )
 
 
-def main():
+def main(path=ROOT / "FINAL_V4_REPORT.md"):
     suites = {s: comparison(s) for s in PINS}
     integrity = []
     audits = []
@@ -399,7 +422,11 @@ def main():
                 continue
             run = runs[name]
             gpu = int(name in ("ours-r2", "ours-no_history"))
-            integrity.append(verify_replay(run, suite, gpu, expected, name))
+            integrity.append(
+                verify_replay(
+                    run, suite, gpu, expected, name, expected_runtime_sha256=V4_RUNTIME_SHA256
+                )
+            )
             counts, details = audit_trials(run)
             audits.append(
                 [
@@ -431,7 +458,7 @@ def main():
         "",
         "## 完整性与 A/A",
         "",
-        f"{len(integrity)} 次 v4 回放使用同一 runtime SHA-256 `{runtime_digest()}`。65,536-token KV、900 workers、CUDA Graph 与 overlap 开启，真实 GPT 模型 gpt-6.2-sol、请求温度 0。"
+        f"{len(integrity)} 次 v4 回放使用同一 runtime SHA-256 `{V4_RUNTIME_SHA256}`。65,536-token KV、900 workers、CUDA Graph 与 overlap 开启，真实 GPT 模型 gpt-6.2-sol、请求温度 0。"
         "逐组核验 complete.json 的产物摘要、冻结 trace 哈希、每个 RID 的输出 token 数和服务启动代数。",
         "",
         next(l for l in tests.splitlines() if l.startswith("Ran ")) + "，全部通过。"
@@ -530,7 +557,6 @@ def main():
             lines.append(
                 f"- [中断尝试]({failure}) 完成 {f['completed']}，失败 {f['failed']}，{f['error']}。"
             )
-    path = ROOT / "FINAL_V4_REPORT.md"
     tmp = path.with_suffix(".tmp")
     tmp.write_text("\n".join(lines) + "\n")
     tmp.replace(path)
